@@ -8,6 +8,67 @@ in the repository.
 
 ## [Unreleased]
 
+## [v0.72.0-alpha] — 2026-12-10
+
+发布正文见 `docs/release-notes-v0.72.0-alpha.md`。**设置变真应用 + 第三种风格 + 切换只改 GUI（壁纸不动、不再卡 2–4 秒）+ 任务栏点击=最小化/弹回 + 亚克力透视下层窗口 + 实机 USB 键盘（新增 xHCI）**。
+
+### 用户报的四个缺陷（现象 → 根因 → 修法）
+
+1. **切风格时背景也跟着变**：`build_caches()` 里有按风格分支的壁纸绘制（flat 刷纯色 `0x0e1726`），
+   所以换风格就换背景。壁纸改为**与风格无关**（只在开机/换壁纸时构建），flat/contrast 用不透明面板
+   盖在上面。门禁逐像素证明三种风格下壁纸差 **0.00**。
+2. **切风格卡 2–4 秒**：`set_style()` 每次调 `build_caches()` 重画 1024×768 壁纸 + 256×192 box-blur。
+   删掉这次重建，改为**只重绘风格拥有的区域**（可见窗口含阴影边距 + 任务栏 + 两个弹出层），
+   日志 `style switch N scheduled damage repaint ms=0 (no cache rebuild)` / `style repaint: N damage rects`。
+3. **点任务栏上正在运行的应用会放大/缩小**：窗口按钮的**双击**分支调了 `request_maximize`。
+   双击最大化整个删除：单击=已聚焦则最小化、否则弹回并聚焦；最大化仍走标题栏中间控件与右键菜单。
+4. **亚克力只看得到桌面背景**：磨砂源只是**壁纸**的模糊镜像。新增窗口栈感知 backdrop：
+   `WALL_SHARP`（锐利降采样）/ `BD_SHARP`（按下层窗口 z 序从层缓存降采样贴入）/ `SMALL`（局部模糊结果），
+   `backdrop_key` 只含与自身相交的下层窗口；拖动走"仅壁纸"轻量路径，松手后完整重算。
+5. **实机 USB 键盘完全无输入**：内核只有 EHCI（USB2），现代实机基本只有 xHCI（USB3），
+   且 GUI 只读 PS/2。新增 `kernel/drivers/usb_xhci.c`（HCRST / 命令环 / 事件环 / ERST / DCBAA /
+   interrupter / Enable Slot / 端口复位 / Address Device 两趟 / Configure Endpoint / boot HID 轮询），
+   并把 EHCI+xHCI 的 HID 报告统一翻成 PS/2 set-1 扫描码注入
+   （`mbos_kbd_inject_scancode` / `mbos_mouse_inject_report`，鼠标复用 16 项边沿队列），
+   PS/2 原路径一行未改 → shell / GUI / `wl_keyboard` / `wl_pointer` 全部自动拿到 USB 输入。
+6. **高对比风格第一版面板半透明**：`round_rect()` 在 `r = 0` 时把每像素覆盖率夹到 0.5
+   （到夹取中心距离恒 0），"不透明黑"实际只有 50% 黑。直角面板改整数 `rect_fill` + 3 px 白边。
+
+### 新增
+
+- **系统设置变真应用**：四页签（账户 / 外观 / 系统 / 关于）+ 滚轮滚动 + 开关行；账户页读真实
+  `login_current_user()/login_current_uid()`，系统页显示版本 / 分辨率 / 运行时间 / 应用数。
+  绘制与命中测试共用同一套布局常量（v0.71 的两处各算一套就是那次的 bug）。
+- **第三种风格 高对比 Contrast**：纯黑面板、3 px 白边、直角、白字；`SHELL.CFG` 新增 `style=contrast`；
+  风格行按 玻璃→扁平→高对比→玻璃 循环。
+- **图标随风格变**：玻璃=伪 3D 玻璃盘（投影 + 纵向面渐变 + 顶部高光带 + 底部压暗 + 1 px 内高光 + 白字形）；
+  扁平/高对比=平板 + 白字形（高对比再加白色外轮廓）。全部整数运算（无 SSE 目标禁 f32）。
+- **壁纸机制（图片）**：设置 → 外观 → 背景壁纸，内置渐变 ↔ `/mnt/fat/WALL.BMP`
+  （未压缩 BIFF BMP 24/32bpp、边长 ≤4096、最近邻缩放到 1024×768）；缺失或格式不对时如实报告并保留内置壁纸。
+  **默认图片仍未选定**，出厂默认是内置渐变。
+- **动画开关**：关闭后不再绘制打开/最小化/菜单的淡入淡出叠层（动作照常执行）。
+- **xHCI 主机控制器** + USB 输入进 GUI（两个 GUI 帧循环每帧 `usb_input_idle()`）。
+
+### 验证
+
+- 冒烟 `build/smoke72.py` **24/24**：任务栏最小化/弹回且从不 maximize、亚克力重叠区像素差 86–142、
+  三种风格壁纸逐像素差 0.00 且窗口区域变化、切换从不 rebuild 缓存、四页签可点、无 PANIC。
+- USB：`usb_keyboard_acceptance.py` **30/30**；`-machine pc,i8042=off`（USB 为唯一输入源）下仍能打字与移动指针。
+- 回归：`usb_hid 14/14`、EHCI 存储 `7/7`（整盘 CRC 未变）、PS/2 编辑器 `5/5`、`apps_taskbar 9/9`、`gui_keyowners 13/13`。
+- GUI 全量 `gui_sweep.py`：见发布正文（同一份 ISO 连续全量）。
+
+### 已知限制
+
+- xHCI 只在 QEMU 验证，**实机未测**（原始缺陷来自真机，仍需一次真机复测）；QEMU 的 usb-kbd 挂在 USB2 口，
+  SuperSpeed 路径未实测；仅 boot HID；xHCI 无大容量存储 / hub / 中断投递；USB 键盘按住无自动重复。
+- 图片壁纸只接受 BMP 24/32bpp 未压缩，固定缩放到 1024×768（不裁剪）；默认图片未选定。
+- 亚克力 backdrop 只看与该窗口相交的下层窗口；拖动期间按壁纸锚点采样（松手校准）；
+  最大化过渡期间的下层窗口不参与采样。
+- 高对比风格无阴影/模糊（风格定义）；三种风格固定色板；动画开关只在本次会话生效；设置页暂无键盘导航。
+- 全部验证在 QEMU 11.1 + TCG，真机未测。
+
+
+
 （下一批 GUI / 系统改动记在这里。）
 
 ## [v0.71.0-alpha] — 2026-11-26

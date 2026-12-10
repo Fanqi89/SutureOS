@@ -67,6 +67,27 @@ uint32_t mbos_kbd_mirror_dropped(void);
  * wl_keyboard.modifiers. */
 uint32_t mbos_kbd_mod_state(void);
 
+/* ---- injected scancodes (USB HID -> the PS/2 input path) ----------------
+ * A USB boot keyboard (EHCI or xHCI, see kernel/drivers/usb_hid.c) is decoded
+ * into set-1 make/break bytes - an E0 prefix is queued as its own byte - and
+ * pushed here.  mbos_kbd_poll() drains this ring BEFORE it touches port 0x60,
+ * so every consumer of the PS/2 path gets USB keys with no driver-specific
+ * code: the shell's console_getc(), both GUI runners and the wl_keyboard
+ * mirror (which copies whatever reaches mbos_kbd_decode()).
+ *
+ * The PS/2 path itself is untouched: with nothing injected this costs one
+ * head/tail compare, and the injected bytes go through the very same decoder,
+ * so shift/ctrl/caps handling, the E0 prefix and the Ctrl+<letter> folding all
+ * behave identically for USB and PS/2 keys.
+ *
+ * A full ring drops the newest byte and counts it in
+ * mbos_kbd_inject_dropped(); the pollers run every idle iteration / GUI frame,
+ * so a keyboard cannot realistically outrun it. */
+#define MBOS_KBD_INJECT_SIZE 64
+
+void     mbos_kbd_inject_scancode(uint8_t sc);
+uint32_t mbos_kbd_inject_dropped(void);
+
 /* IRQ1 path: the handler drains 0x60 into a 64-byte scancode ring (so a burst
  * injected faster than the shell polls is no longer lost) and mbos_kbd_poll()
  * pops from it. Register with moos_irq_register(0x21, ...) and call

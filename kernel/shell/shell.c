@@ -285,13 +285,9 @@ static void shell_kbd_fill(int budget)
 }
 
 
-/* Defined below (after the USB HID helpers); console_getc drains its ring. */
-static void shell_hid_fill(void);
-
 int console_getc(void) {
     if (g_kbd_tail == g_kbd_head) {
         shell_kbd_fill(16);                 /* refill: one poll is not enough */
-        if (g_kbd_tail == g_kbd_head) shell_hid_fill();
         if (g_kbd_tail == g_kbd_head) return -1;
     }
     {
@@ -449,10 +445,14 @@ int shell_run(void) {
                     virtio_gpu_service();
                 }
                 /* USB HID: poll the boot keyboard/mouse + hot-plug rescan
-                 * while the shell is idle (no-op without an EHCI controller). */
+                 * while the shell is idle (no-op without a controller). Both
+                 * controller classes matter: EHCI (USB 2.0) and xHCI (USB 3.x)
+                 * feed the same PS/2 input path. */
                 {
                     extern void usb_hid_idle(void);
+                    extern void usb_xhci_idle(void);
                     usb_hid_idle();
+                    usb_xhci_idle();
                 }
                 /* VMware SVGA II 2D backend: no-op unless `vmsvga on` was typed. */
                 {
@@ -3151,30 +3151,16 @@ int shell_cmd_hdavol(int argc, char **argv) {
     return 0;
 }
 
-/* Drain decoded USB HID keyboard characters into the same ring. A machine
- * whose only keyboard is USB has nothing on the PS/2 port, and QEMU's input
- * layer routes injected keys to the USB keyboard only when one exists, so this
- * is also what makes typing work in a USB-keyboard VM. No-op when no HID
- * device is claimed (every machine without an EHCI controller). */
-static void shell_hid_fill(void)
-{
-    if (!usb_hid_present()) return;
-    for (int i = 0; i < 8; i++) {
-        const int ch = usb_hid_take_char();
-        if (ch <= 0) return;
-        {
-            const int next = (g_kbd_head + 1) % SHELL_KBD_RING;
-            if (next == g_kbd_tail) return;      /* ring full */
-            g_kbd_ring[g_kbd_head] = (char)ch;
-            g_kbd_head = next;
-        }
-    }
-}
-
 /* ==================== USB HID status / live monitor ====================
  * The EHCI driver (kernel/drivers/usb_ehci.c) owns the storage path; the HID
  * class driver (kernel/drivers/usb_hid.c) owns the boot keyboard/mouse and the
- * root-port rescan.
+ * root-port rescan; kernel/drivers/usb_xhci.c owns USB 3.x controllers and
+ * registers its boot devices with the same class layer.
+ *
+ * USB keyboards/mice are no longer drained as characters: their reports are
+ * translated into PS/2 set-1 scancodes / mouse state (see usb_hid.c), so the
+ * shell's console_getc() gets them from mbos_kbd_poll() exactly like PS/2 keys
+ * and the GUI needs no USB code at all.
  *
  *   usbinfo                  rescan the EHCI root ports, list the attached
  *                            keyboards/mice, show the last decoded event and
@@ -3237,6 +3223,31 @@ int shell_cmd_usbinfo(int argc, char **argv)
         shell_puts("  (no boot keyboard/mouse; plug one into an EHCI root port "
                    "and run 'usbinfo scan')\n");
 
+    /* xHCI (USB 3.x) devices live in their own list but feed the same input
+     * path, so they are listed next to the EHCI ones. */
+    {
+        extern int usb_xhci_init(void);
+        extern int usb_xhci_count(void);
+        extern int usb_xhci_kind(int i);
+        extern const char *usb_xhci_name(int i);
+        const int xn = usb_xhci_init();
+
+        if (xn > 0) {
+            int xi;
+
+            shell_printf("usbinfo: %d HID device(s) on the xHCI controller\n", xn);
+            for (xi = 0; xi < 8; xi++) {
+                int kind = usb_xhci_kind(xi);
+                const char *what = kind == USB_HID_KIND_KEY ? "kbd" :
+                                   kind == USB_HID_KIND_MOUSE ? "mouse" : "-";
+
+                if (kind == USB_HID_KIND_NONE)
+                    continue;
+                shell_printf("  xhci%d %-5s %s\n", xi, what, usb_xhci_name(xi));
+            }
+        }
+    }
+
     {
         usb_hid_event_t last;
         if (usb_hid_last_event(&last))
@@ -3255,8 +3266,10 @@ int shell_cmd_usbinfo(int argc, char **argv)
                      watch_seconds);
         while (g_tick_count < deadline) {
             usb_hid_event_t ev;
+            extern void usb_xhci_idle(void);
 
             (void)usb_hid_scan();
+            usb_xhci_idle();
             while (usb_hid_poll(&ev) == 1) {
                 usbinfo_show_event(&ev);
                 printed++;

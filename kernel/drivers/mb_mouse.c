@@ -68,6 +68,7 @@ static uint32_t g_packets;          /* diagnostics                         */
 static uint32_t g_dropped;
 static uint32_t g_obf_seen;         /* status polls that saw the OBF bit    */
 static uint32_t g_aux_seen;         /* ... of which came from the aux port  */
+static int      g_hid_seen;         /* 1 once a USB HID pointer reported    */
 
 uint32_t mbos_mouse_obf_seen(void) { return g_obf_seen; }
 uint32_t mbos_mouse_aux_seen(void) { return g_aux_seen; }
@@ -255,7 +256,14 @@ int mbos_mouse_init(void)
 
 int mbos_mouse_present(void)
 {
-    return g_present;
+    /* A USB HID pointer is as "present" as the 8042 aux device: the GUI only
+     * asks this to decide whether to run with a cursor at all. */
+    return g_present || g_hid_seen;
+}
+
+int mbos_mouse_hid_seen(void)
+{
+    return g_hid_seen;
 }
 
 static void click_push(int x, int y, int button)
@@ -281,6 +289,48 @@ int mbos_mouse_take_click(int *x, int *y, int *button)
     if (y) *y = g_clicks[g_click_tail].y;
     if (button) *button = g_clicks[g_click_tail].button;
     g_click_tail = (g_click_tail + 1) % CLICK_QUEUE;
+    return 1;
+}
+
+/* USB HID boot-mouse report -> the very same state the PS/2 decoder updates.
+ * dx/dy are the report's signed deltas with Y already pointing down (screen
+ * direction), `wheel` is in notches with the PS/2 sign convention (positive =
+ * up / away from the user). Everything else - button edge queue, click queue,
+ * wheel accumulator - is reused verbatim, so the Wayland pointer replay and the
+ * GUI see one pointer regardless of which controller delivered it. */
+int mbos_mouse_inject_report(int dx, int dy, int buttons, int wheel)
+{
+    const int pressed = buttons & ~g_buttons;
+    const int changed = buttons != g_buttons;
+
+    g_hid_seen = 1;
+
+    g_x += dx;
+    g_y += dy;
+
+    if (wheel != 0) {
+        g_wheel += wheel;
+        if (g_wheel > 64) g_wheel = 64;
+        if (g_wheel < -64) g_wheel = -64;
+        g_wheel_events++;
+    }
+
+    if (changed) {
+        const int next = (g_btnq_head + 1) % BTN_QUEUE;
+        if (next == g_btnq_tail) {      /* full: drop the oldest transition */
+            g_btnq_tail = (g_btnq_tail + 1) % BTN_QUEUE;
+            g_btnq_dropped++;
+        }
+        g_btnq[g_btnq_head] = buttons;
+        g_btnq_head = next;
+    }
+    g_buttons = buttons;
+
+    if (pressed != 0) {
+        const int btn = (pressed & 0x01u) ? 0 : ((pressed & 0x02u) ? 1 : 2);
+        click_push(g_x, g_y, btn);
+    }
+    g_packets++;
     return 1;
 }
 

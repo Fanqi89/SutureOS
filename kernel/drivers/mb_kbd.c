@@ -194,6 +194,34 @@ uint32_t mbos_kbd_mod_state(void)
     return m;
 }
 
+/* ==================== injected (USB HID) scancodes ====================
+ * Dedicated single-producer/single-consumer ring in front of the 8042 poll.
+ * Producers: the USB HID class driver (one of two controllers, never both at
+ * once). Consumers: console_getc()/shell_kbd_fill(), the GUI runners, and the
+ * wl_keyboard mirror (indirectly, through mbos_kbd_decode()). */
+static uint8_t g_inject[MBOS_KBD_INJECT_SIZE];
+static volatile uint32_t g_inject_head;      /* producer */
+static volatile uint32_t g_inject_tail;      /* consumer */
+static volatile uint32_t g_inject_dropped;
+
+void mbos_kbd_inject_scancode(uint8_t sc)
+{
+    const uint32_t head = g_inject_head;
+    const uint32_t next = (head + 1u) % MBOS_KBD_INJECT_SIZE;
+
+    if (next == g_inject_tail) {                 /* full: drop the newest */
+        g_inject_dropped++;
+        return;
+    }
+    g_inject[head] = sc;
+    g_inject_head = next;
+}
+
+uint32_t mbos_kbd_inject_dropped(void)
+{
+    return g_inject_dropped;
+}
+
 int mbos_kbd_decode(uint8_t scancode)
 {
     const uint8_t sc = scancode;
@@ -339,6 +367,18 @@ int mbos_kbd_poll(void)
      * only recovered when an IRQ1 handler happened to read the aux byte as if it
      * were a scancode). So: drain aux bytes into the mouse, return only
      * scancodes. */
+    /* Injected (USB HID) bytes come first: a machine whose only keyboard is
+     * USB has nothing on the PS/2 port, and this keeps the injected stream and
+     * the hardware stream strictly ordered for the decoder. */
+    {
+        const uint32_t tail = g_inject_tail;
+        if (tail != g_inject_head) {
+            const uint8_t sc = g_inject[tail];
+            g_inject_tail = (tail + 1u) % MBOS_KBD_INJECT_SIZE;
+            return (int)sc;
+        }
+    }
+
     for (int guard = 0; guard < 16; guard++) {
         const uint8_t st = inb(MBOS_KBD_STAT);
         if ((st & MBOS_KBD_STAT_OBF) == 0)
@@ -417,6 +457,23 @@ void st_mbos_kbd_test(void)
     ok = ok && (mbos_kbd_decode(0xAA) == 0);
     ok = ok && (mbos_kbd_decode(0xBA) == 0);
     ok = ok && (mbos_kbd_decode(0x1E) == 'a');   /* still decodes after breaks */
+
+    /* 5) USB HID injection: a queued set-1 byte is what the PS/2 poll returns
+     *    next, so the shell/GUI/wl_keyboard path cannot tell the two sources
+     *    apart. (The line is idle at boot, so this cannot steal a real key.) */
+    mbos_kbd_init();
+    {
+        int drained = 0;
+        while (mbos_kbd_poll() >= 0 && drained++ < 64) { }
+    }
+    mbos_kbd_inject_scancode(0xE0);
+    mbos_kbd_inject_scancode(0x48);
+    mbos_kbd_inject_scancode(0xE0);
+    mbos_kbd_inject_scancode(0xC8);
+    ok = ok && (mbos_kbd_poll() == 0xE0);
+    ok = ok && (mbos_kbd_poll() == 0x48);
+    ok = ok && (mbos_kbd_poll() == 0xE0);
+    ok = ok && (mbos_kbd_poll() == 0xC8);
 
     st_run("mandelbrot_kbd", ok);
 }

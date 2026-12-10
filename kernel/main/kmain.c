@@ -367,6 +367,16 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
         extern int usb_hid_init(void);
         (void)usb_hid_init();
     }
+    /* ---- USB 3.x (xHCI) host controller ---------------------------------
+     * Separate controller class from EHCI, so both can coexist. Boot HID
+     * devices found behind its root ports are registered with the same class
+     * layer and injected into the PS/2 input path. A machine without an xHCI
+     * controller logs exactly one "[usb-xhci] no controller" line and changes
+     * nothing else. */
+    {
+        extern int usb_xhci_init(void);
+        (void)usb_xhci_init();
+    }
     }
 
     /* ---- ATAPI 光驱（数据盘） ---------------------------------------------

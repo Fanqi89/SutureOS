@@ -66,6 +66,10 @@ SUITE = [
     ('unix_acceptance.py', 'unix'),
     ('shm_acceptance.py', 'shm'),
     ('fdpass_acceptance.py', 'fdpass'),
+    # v0.72: xHCI (USB 3.x) boot keyboard/mouse -> the shared PS/2 input path.
+    # Three real boots (xHCI keyboard + GUI typing, USB-only pc,i8042=off, and
+    # no-controller degradation), so it is the slowest gate in the suite.
+    ('usb_keyboard_acceptance.py', 'usb_kbd'),
 ]
 
 RE_TAIL = re.compile(r'checks=(\d+)\s+ok=(\d+)\s+fail=(\d+)')

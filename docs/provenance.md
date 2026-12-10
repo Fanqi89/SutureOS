@@ -173,6 +173,17 @@ add copies from that repository.
 | 未合入 | 同一棵树里的扁平化桌面（`FLAT_*` 色板、纯色壁纸、不透明窗面、去亚克力/阴影、任务栏与菜单重绘）—— 本项目保留圆角 + 轻亚克力 + Fluent 外观 |
 | 核对方式 | 87 个差异文件逐字节比对：除行尾/空白归一化外无实质改动；未入库 `sutureos.img`（作者测试镜像） |
 
+## v0.72 新增：xHCI（USB 3.x）主机控制器 + USB HID 输入注入
+
+| 项 | 内容 |
+|---|---|
+| 文件 | `kernel/drivers/usb_xhci.c`（新增，约 1.8k 行）、`kernel/drivers/usb_xhci.h`（新增）；`kernel/drivers/usb_hid.c/.h`（从 EHCI 专用改为 EHCI+xHCI 共享的 HID 类层）、`kernel/drivers/mb_kbd.c/.h`、`kernel/drivers/mb_mouse.c/.h`（新增注入 API）、`kernel/gui/slint_bridge.c`、`kernel/main/kmain.c`、`kernel/shell/shell.c`（USB 相关接线） |
+| 来源 | **本项目原创实现**，没有拷贝任何第三方代码。实现依据是公开规范：xHCI 接口规范（USB-IF，xHCI 1.1，第 4/5/6 章：能力寄存器、命令环/事件环/ERST/DCBAA、Enable Slot / Address Device / Configure Endpoint、端口复位与速度协商）、USB 2.0 第 9 章（标准设备请求）、HID 1.11 附录 B（boot 键盘 8 字节 / boot 鼠标 3 字节报告布局） |
+| 参考笔记 | 内部工程检查清单 `xhci-usb3-controller-bringup`（本项目自有的调试笔记：Setup Stage TRB 必须内联 + IDT、ERDP.EHB 只在读回为 1 时清、QEMU 11.1 的 Configure Endpoint 需要"EP0 不在 add list"形式等），不是第三方源码 |
+| 与既有代码的关系 | EHCI 存储与 HID 路径一行未删；`usb_hid.c` 变成两条控制器共用的**报告解码层**，把 HID usage 翻成 PS/2 set-1 扫描码后经 `mbos_kbd_inject_scancode()` 注入既有输入环 —— 于是 shell、Rust GUI、Wayland `wl_keyboard`/`wl_pointer` 都不需要改就能收到 USB 输入 |
+| 未做（如实登记） | xHCI 大容量存储、hub、isochronous、中断投递（全轮询）；只处理 boot HID；热插拔只验了开机枚举；SuperSpeed 路径在 QEMU 上没有被真实 exercising；**实机未测** |
+| 许可 | 本项目原创代码，随本仓库 GPL-3.0 发布；无第三方版权声明需要保留 |
+
 ## Symbol Prefix Legend
 
 | Prefix | Module |

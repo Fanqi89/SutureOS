@@ -43,6 +43,23 @@ __attribute__((weak)) int vsync_hz100(void) { return 0; }
 __attribute__((weak)) int vsync_available(void) { return 0; }
 
 int suture_gui_vsync_wait(void) { return vsync_present(); }
+
+/* ---- USB HID input pump ---------------------------------------------------
+ * USB keyboards/mice (EHCI USB 2.0 and xHCI USB 3.x) are translated into the
+ * PS/2 input path by kernel/drivers/usb_hid.c, so both GUI runners receive them
+ * through mbos_kbd_poll()/mbos_mouse_* like any PS/2 device - but while the
+ * desktop owns the CPU something still has to poll the controllers. One call
+ * per frame is enough: both idle hooks are internally rate-limited (one device
+ * per call, port scan every 64 calls) and cost one compare each when no
+ * controller exists. */
+static void usb_input_idle(void)
+{
+    extern void usb_hid_idle(void);
+    extern void usb_xhci_idle(void);
+
+    usb_hid_idle();
+    usb_xhci_idle();
+}
 int suture_gui_vsync_hz100(void) { return vsync_hz100(); }
 
 extern uint32_t suture_gui_interactive_step(uint32_t *fb, int32_t w, int32_t h,
@@ -214,6 +231,9 @@ int slint_gui_run_interactive(void)
         if (frames > 1800) break;
 
         if (mouse) mbos_mouse_poll();
+        /* USB HID: poll the EHCI/xHCI boot devices; their reports land in
+         * the PS/2 input state read just below. */
+        usb_input_idle();
         int mx = mouse ? mbos_mouse_x() : (int)w / 2;
         int my = mouse ? mbos_mouse_y() : (int)h / 2;
         if (mx < 0) mx = 0;
@@ -373,6 +393,9 @@ int slint_gui_run_shell(void)
         if (frames > 20000) break;
         if (((g_tick_count - start) * 10u) > 900000u) break;
         if (mouse) mbos_mouse_poll();
+        /* USB HID: poll the EHCI/xHCI boot devices; their reports land in
+         * the PS/2 input state read just below. */
+        usb_input_idle();
         int mx = mouse ? mbos_mouse_x() : (int)w / 2;
         int my = mouse ? mbos_mouse_y() : (int)h / 2;
         if (mx < 0) mx = 0;

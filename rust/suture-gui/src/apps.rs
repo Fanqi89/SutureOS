@@ -85,6 +85,9 @@ extern "C" {
                             scale: *mut i32, serial: *mut u32,
                             px: *mut *const u8) -> i32;
     fn console_printf(fmt: *const u8, ...) -> i32;
+    /* kernel/security/login.c: who is logged in right now (never hard-coded). */
+    fn login_current_user() -> *const u8;
+    fn login_current_uid() -> u32;
 }
 
 /// v0.59.x: how many wl_surface commits the kernel server has seen. The shell
@@ -766,7 +769,7 @@ fn text_at(s: &mut Surface<'_>, x: i32, y: i32, t: &str, c: u32, a: u32) -> i32 
 }
 
 /// Blend `c` towards white by `pct` percent (integer only).
-fn lighten(c: u32, pct: u32) -> u32 {
+pub fn lighten(c: u32, pct: u32) -> u32 {
     let mix = |sh: u32| -> u32 {
         let v = (c >> sh) & 0xff;
         (v + (0xff - v) * pct / 100) & 0xff
@@ -845,68 +848,370 @@ pub fn draw_body(s: &mut Surface<'_>, accent: u32, wx: i32, wy: i32, w: i32, h: 
     }
 }
 
-/* v0.71: 系统设置 is interactive. The shell owns the desktop style (it is the
- * one that draws both looks), so it pushes the current value here for the value
- * text and asks `settings_row_at()` which row a click landed on. The row layout
- * constants below mirror `settings_body` - keep them in sync if you move rows. */
-static mut SETTINGS_STYLE: u8 = 0;
-pub const SETTINGS_ROW_STYLE: i32 = 1;
-const SETTINGS_ROW_TOP: i32 = TITLE_H + 20;
-const SETTINGS_ROW_H: i32 = 52;
-const SETTINGS_ROW_PITCH: i32 = 62;
+/* ---------------- v0.72: 系统设置 is a real preference app ------------------
+ * Four tabs (账户 / 外观 / 系统 / 关于) with scrollable rows inside each one.
+ * apps.rs only *draws* the page and answers "which tab / which row did the
+ * pointer land on"; everything with a side effect (desktop style, wallpaper,
+ * animations) belongs to the shell, which owns the compositor - so the shell
+ * dispatches on (tab, row) and never has to know the layout.
+ *
+ * The layout constants are shared by the draw and the hit tests, which is what
+ * keeps a click from landing on a row that was drawn somewhere else (the v0.71
+ * split between settings_body and settings_row_at was exactly that bug). */
+pub const SETTINGS_TABS: usize = 4;
+pub const SETTINGS_TAB_NAMES: [&str; SETTINGS_TABS] = ["账户", "外观", "系统", "关于"];
+const SETTINGS_TAB_Y: i32 = TITLE_H + 10;
+const SETTINGS_TAB_H: i32 = 26;
+const SETTINGS_TAB_GAP: i32 = 6;
+const SETTINGS_ROW_TOP: i32 = TITLE_H + 50;
+const SETTINGS_ROW_H: i32 = 40;
+const SETTINGS_ROW_PITCH: i32 = 46;
+const SETTINGS_FOOT: i32 = 26;          /* hint line at the bottom of the body */
+const SETTINGS_MAX_ROWS: i32 = 5;
 
-pub fn settings_set_style(v: u8) {
-    unsafe { SETTINGS_STYLE = v; }
+static mut SETTINGS_STYLE: u8 = 0;
+static mut SETTINGS_TAB: i32 = 1;       /* 外观 - the tab people open this for */
+static mut SETTINGS_WALL: u8 = 0;       /* 0 = built-in wallpaper, 1 = WALL.BMP */
+static mut SETTINGS_ANIM: u8 = 1;
+static mut SETTINGS_SCROLL: i32 = 0;
+static mut SETTINGS_H: i32 = 300;       /* last drawn window height (scroll limit) */
+static mut UPTIME_BUF: [u8; 16] = [0; 16];
+
+pub fn settings_set_style(v: u8) { unsafe { SETTINGS_STYLE = v; } }
+pub fn settings_set_wall(v: u8) { unsafe { SETTINGS_WALL = v; } }
+pub fn settings_get_wall() -> u8 { unsafe { SETTINGS_WALL } }
+pub fn settings_set_anim(v: u8) { unsafe { SETTINGS_ANIM = v; } }
+pub fn settings_get_anim() -> u8 { unsafe { SETTINGS_ANIM } }
+pub fn settings_tab() -> i32 { unsafe { SETTINGS_TAB } }
+
+/// Switch page. Resets the scroll position, because a 5-row page and a 3-row
+/// page do not share a scroll range.
+pub fn settings_set_tab(v: i32) {
+    unsafe {
+        SETTINGS_TAB = v.clamp(0, SETTINGS_TABS as i32 - 1);
+        SETTINGS_SCROLL = 0;
+    }
 }
 
-/// Window-relative y (plus the window height) -> settings row index, or -1.
-pub fn settings_row_at(y: i32, h: i32) -> i32 {
-    let mut ry = SETTINGS_ROW_TOP;
-    let mut row = 0i32;
-    while row < 3 {
-        if ry + SETTINGS_ROW_H > h - 14 {
-            break;
+fn settings_tab_w(w: i32) -> i32 {
+    let n = SETTINGS_TABS as i32;
+    ((w - 2 * PAD) - (n - 1) * SETTINGS_TAB_GAP) / n
+}
+
+fn settings_rows_visible(h: i32) -> i32 {
+    let n = (h - SETTINGS_ROW_TOP - SETTINGS_FOOT) / SETTINGS_ROW_PITCH;
+    n.clamp(1, SETTINGS_MAX_ROWS)
+}
+
+/// How many rows the page has. Kept next to the row table so the two agree.
+pub fn settings_row_count(t: i32) -> i32 {
+    match t {
+        0 => 4,          /* 账户 */
+        1 => 3,          /* 外观 */
+        2 => 4,          /* 系统 */
+        _ => 4,          /* 关于 */
+    }
+}
+
+/// `p` -> &str, bounded, so a kernel string without a NUL cannot run away.
+unsafe fn cstr<'a>(p: *const u8) -> &'a str {
+    if p.is_null() {
+        return "?";
+    }
+    let mut n = 0usize;
+    while n < 32 && *p.add(n) != 0 {
+        n += 1;
+    }
+    core::str::from_utf8(core::slice::from_raw_parts(p, n)).unwrap_or("?")
+}
+
+/// Live uptime as "N s" (the shell ticks at 100 Hz).
+fn uptime_str() -> &'static str {
+    let secs = (crate::shell_tick() / 100u64) as u32;
+    let mut d = [0u8; 12];
+    let n = fmt_u32(&mut d, secs);
+    unsafe {
+        let b = &mut *core::ptr::addr_of_mut!(UPTIME_BUF);
+        let mut m = 0usize;
+        let mut k = 0usize;
+        while k < n {
+            b[m] = d[k];
+            m += 1;
+            k += 1;
         }
-        if y >= ry && y < ry + SETTINGS_ROW_H {
-            return row;
+        b[m] = b' ';
+        m += 1;
+        b[m] = b's';
+        m += 1;
+        core::str::from_utf8(core::slice::from_raw_parts(b.as_ptr(), m)).unwrap_or("?")
+    }
+}
+
+/// The (label, value) pairs of one page. Values that depend on state pick one of
+/// a few static strings, so the table never has to allocate.
+fn settings_rows(t: i32) -> [(&'static str, &'static str); SETTINGS_MAX_ROWS as usize] {
+    match t {
+        0 => {
+            let (user, kind) = unsafe {
+                let u = cstr(login_current_user());
+                if login_current_uid() == 0 { (u, "管理员 (root)") } else { (u, "普通用户") }
+            };
+            [("用户名", user),
+             ("登录状态", "已登录"),
+             ("账户类型", kind),
+             ("切换账户", "命令行 login 切换"),
+             ("", "")]
         }
-        ry += SETTINGS_ROW_PITCH;
-        row += 1;
+        1 => {
+            let style = match unsafe { SETTINGS_STYLE } {
+                1 => "扁平 ・ Flat",
+                2 => "高对比 ・ Contrast",
+                _ => "玻璃 ・ Fluent",
+            };
+            let wall = if unsafe { SETTINGS_WALL } == 1 {
+                "图片 WALL.BMP"
+            } else {
+                "内置渐变（默认）"
+            };
+            let anim = if unsafe { SETTINGS_ANIM } == 1 { "开启" } else { "关闭" };
+            [("外观风格", style),
+             ("背景壁纸", wall),
+             ("动画效果", anim),
+             ("", ""),
+             ("", "")]
+        }
+        2 => [("系统版本", "SutureOS 0.72.0-alpha"),
+              ("桌面分辨率", "1024 x 768"),
+              ("运行时间", uptime_str()),
+              ("桌面应用", "6 个"),
+              ("", "")],
+        _ => [("系统名称", "SutureOS"),
+              ("内核", "C + Rust (no_std)"),
+              ("桌面外壳", "suture-gui"),
+              ("许可证", "GPL-3.0"),
+              ("", "")],
+    }
+}
+
+/// Window-relative (x, y) -> tab index, or -1.
+pub fn settings_tab_at(x: i32, y: i32, w: i32, _h: i32) -> i32 {
+    if y < SETTINGS_TAB_Y || y >= SETTINGS_TAB_Y + SETTINGS_TAB_H {
+        return -1;
+    }
+    let tw = settings_tab_w(w);
+    let mut i = 0i32;
+    while i < SETTINGS_TABS as i32 {
+        let x0 = PAD + i * (tw + SETTINGS_TAB_GAP);
+        if x >= x0 && x < x0 + tw {
+            return i;
+        }
+        i += 1;
     }
     -1
 }
 
-/// 系统设置: three rounded setting rows, each with a label on the left, the
-/// value right-aligned, and an accent pill on the left edge. v0.71: the
-/// 外观风格 row is clickable (it toggles the desktop style).
+/// Window-relative (x, y) -> absolute row index of the current page, or -1.
+pub fn settings_row_at(x: i32, y: i32, w: i32, h: i32) -> i32 {
+    if x < PAD || x >= w - PAD {
+        return -1;
+    }
+    let vis = settings_rows_visible(h);
+    let total = settings_row_count(unsafe { SETTINGS_TAB });
+    let mut k = 0i32;
+    while k < vis {
+        let y0 = SETTINGS_ROW_TOP + k * SETTINGS_ROW_PITCH;
+        if y >= y0 && y < y0 + SETTINGS_ROW_H {
+            let r = unsafe { SETTINGS_SCROLL } + k;
+            if r < total {
+                return r;
+            }
+            return -1;
+        }
+        k += 1;
+    }
+    -1
+}
+
+/// Wheel over the settings window: scroll the current page by `n` rows.
+pub fn settings_scroll_by(n: i32) -> bool {
+    unsafe {
+        let total = settings_row_count(SETTINGS_TAB);
+        let vis = settings_rows_visible(SETTINGS_H);
+        let max = (total - vis).max(0);
+        if max == 0 {
+            return false;
+        }
+        let before = SETTINGS_SCROLL;
+        SETTINGS_SCROLL = (SETTINGS_SCROLL + n).clamp(0, max);
+        SETTINGS_SCROLL != before
+    }
+}
+
+/// Shared drawing of the page: a tab strip, the visible rows, a scrollbar when
+/// the page is longer than the body, and the hint line at the bottom.
 fn settings_body(s: &mut Surface<'_>, accent: u32, wx: i32, wy: i32, w: i32, h: i32) {
+    unsafe { SETTINGS_H = h; }
     let x0 = wx + PAD;
     let x1 = wx + w - PAD;
-    let style_val: &str = if unsafe { SETTINGS_STYLE } == 1 {
-        "扁平 ・ Flat  (点击切换)"
-    } else {
-        "玻璃 ・ Fluent  (点击切换)"
-    };
-    let rows: [(&str, &str); 3] = [
-        ("账户与登录", "alice"),
-        ("外观风格", style_val),
-        ("关于本机", "SutureOS 0.71.0-alpha"),
-    ];
-    let pill = lighten(accent, 10);
-    let mut y = wy + TITLE_H + 20;
-    for (label, value) in rows.iter() {
-        if y + 52 > wy + h - 14 {
-            break;                  /* small window: drop rows that do not fit */
+    let tab = unsafe { SETTINGS_TAB };
+    /* v0.72: the row tint follows the style - the glass body is a bright frosted
+     * panel (a light tint would vanish into it) while the flat and high-contrast
+     * bodies are dark (a dark tint would vanish there). */
+    let glass = unsafe { SETTINGS_STYLE } == 0;
+    let row_c = if glass { 0x0b1220u32 } else { 0xffffffu32 };
+    let row_a = if glass { 0xe8u32 } else { 0x14u32 };
+    /* ---- tab strip ---- */
+    let tw = settings_tab_w(w);
+    let mut i = 0i32;
+    while i < SETTINGS_TABS as i32 {
+        let tx = wx + PAD + i * (tw + SETTINGS_TAB_GAP);
+        let ty = wy + SETTINGS_TAB_Y;
+        let active = i == tab;
+        round_row(s, tx, ty, tx + tw, ty + SETTINGS_TAB_H, row_c,
+                  if active { 0xec } else { if glass { 0xb4 } else { row_a } });
+        let label = SETTINGS_TAB_NAMES[i as usize];
+        let lw = text_w(label);
+        text(s, tx + (tw - lw) / 2, ty + 6, label,
+             if active { TEXT_HI } else { TEXT_MID },
+             if active { 0xff } else { 0xdc });
+        if active {
+            /* Fluent cue: the selected tab gets an accent underline */
+            s.rect_fill(tx + 6, ty + SETTINGS_TAB_H - 3, tx + tw - 6,
+                        ty + SETTINGS_TAB_H, accent, 0xff);
         }
-        let y1 = y + 52;
-        round_row(s, x0, y, x1, y1, 0xffffff, 0x1a);
-        /* accent pill: a 4 px bar inset from the row's rounded edges */
-        s.rect_fill(x0 + 12, y + 16, x0 + 16, y1 - 16, pill, 0xe8);
-        text(s, x0 + 30, y + 18, label, TEXT_HI, 0xf2);
-        let vx = (x1 - 16 - text_w(value)).max(x0 + 30 + text_w(label) + 12);
-        text(s, vx, y + 18, value, TEXT_MID, 0xe2);
-        y = y1 + 10;
+        i += 1;
     }
+    /* ---- rows ---- */
+    let rows = settings_rows(tab);
+    let total = settings_row_count(tab);
+    let vis = settings_rows_visible(h);
+    let scroll = unsafe { SETTINGS_SCROLL };
+    let pill = lighten(accent, 10);
+    let right = if total > vis { x1 - 10 } else { x1 };
+    let mut k = 0i32;
+    while k < vis {
+        let r = scroll + k;
+        if r >= total {
+            break;
+        }
+        let (label, value) = rows[r as usize];
+        let y = wy + SETTINGS_ROW_TOP + k * SETTINGS_ROW_PITCH;
+        let y1 = y + SETTINGS_ROW_H;
+        round_row(s, x0, y, right, y1, row_c, row_a);
+        s.rect_fill(x0 + 12, y + 12, x0 + 16, y1 - 12, pill, 0xe8);
+        text(s, x0 + 30, y + 12, label, TEXT_HI, 0xf2);
+        let vx = (right - 14 - text_w(value)).max(x0 + 30 + text_w(label) + 12);
+        text(s, vx, y + 12, value, TEXT_MID, 0xe2);
+        k += 1;
+    }
+    /* ---- scrollbar (only when the page is longer than the body) ---- */
+    if total > vis {
+        let tx0 = x1 - 8;
+        let tx1 = x1 - 4;
+        let ty0 = wy + SETTINGS_ROW_TOP + 2;
+        let ty1 = wy + SETTINGS_ROW_TOP + vis * SETTINGS_ROW_PITCH - 8;
+        s.rect_fill(tx0, ty0, tx1, ty1, 0x000000, 0x38);
+        let track = (ty1 - ty0).max(1);
+        let thumb = (track * vis / total).max(16);
+        let maxs = (total - vis).max(1);
+        let ny = ty0 + (track - thumb) * scroll / maxs;
+        s.rect_fill(tx0, ny, tx1, ny + thumb, 0xa9c4ff, 0x88);
+    }
+    /* ---- hint line: also where the shell paints the focus indicator ---- */
+    let hint = "点击标签切换页面 ・ 点击行修改 ・ 滚轮滚动";
+    text(s, x0 + 4, wy + h - 24, hint,
+         if unsafe { SETTINGS_STYLE } == 0 { 0xdfe9f7 } else { TEXT_LOW }, 0xe8);
+}
+
+
+/* ---------------- v0.72: image wallpaper (设置 -> 外观 -> 背景壁纸) ----------
+ * The user asked for the background to become a picture later, with a setting to
+ * change it, and has not picked a default image yet - so the built-in gradient
+ * stays the default and this path is only used when `/mnt/fat/WALL.BMP` exists.
+ * Accepted subset: uncompressed BIFF BMP, 24 or 32 bpp, any size up to 4096 px
+ * on a side; it is nearest-neighbour scaled to fill the desktop (no crop, no
+ * letterbox, no float maths). Anything else is rejected instead of guessed. */
+pub fn wall_image_load(dst: &mut [u32], w: i32, h: i32) -> bool {
+    if w <= 0 || h <= 0 || dst.len() < (w * h) as usize {
+        return false;
+    }
+    let mut len: usize = 0;
+    let p = unsafe { vfs_read_file(b"/mnt/fat/WALL.BMP\0".as_ptr(), &mut len) };
+    if p.is_null() {
+        unsafe {
+            console_printf(b"[gui-shell] wallpaper: WALL.BMP not found (built-in kept)\n\0"
+                .as_ptr());
+        }
+        return false;
+    }
+    let ok = unsafe { wall_decode(p, len, dst, w, h) };
+    unsafe { lemis_heap_free(p) };
+    if !ok {
+        unsafe {
+            console_printf(b"[gui-shell] wallpaper: WALL.BMP rejected (need 24/32bpp uncompressed BIFF)\n\0"
+                .as_ptr());
+        }
+        return false;
+    }
+    true
+}
+
+unsafe fn wall_decode(b: *const u8, len: usize, dst: &mut [u32], w: i32, h: i32) -> bool {
+    if len < 54 {
+        return false;
+    }
+    let buf = core::slice::from_raw_parts(b, len);
+    let u32_at = |o: usize| -> u32 {
+        (buf[o] as u32) | ((buf[o + 1] as u32) << 8)
+            | ((buf[o + 2] as u32) << 16) | ((buf[o + 3] as u32) << 24)
+    };
+    let u16_at = |o: usize| -> u32 { (buf[o] as u32) | ((buf[o + 1] as u32) << 8) };
+    if buf[0] != b'B' || buf[1] != b'M' {
+        return false;
+    }
+    let off = u32_at(10) as usize;
+    let hdr = u32_at(14) as usize;
+    if hdr < 40 || off >= len {
+        return false;
+    }
+    let iw = u32_at(18) as i32;
+    let ih = u32_at(22) as i32;
+    let bpp = u16_at(28) as i32;
+    let comp = u32_at(30);
+    if iw <= 0 || ih == 0 || comp != 0 || (bpp != 24 && bpp != 32) {
+        return false;
+    }
+    if iw > 4096 || ih.abs() > 4096 {
+        return false;
+    }
+    let top_down = ih < 0;
+    let ih_abs = ih.abs();
+    let stride = ((iw * bpp + 31) / 32) * 4;
+    let need = off as u64 + (stride as u64) * (ih_abs as u64);
+    if need > len as u64 {
+        return false;
+    }
+    let bypp = (bpp / 8) as usize;
+    let mut y = 0i32;
+    while y < h {
+        let sy = (y as i64 * ih_abs as i64 / h as i64) as i32;
+        let row = if top_down { sy } else { ih_abs - 1 - sy };
+        let base = off + row as usize * stride as usize;
+        let mut x = 0i32;
+        while x < w {
+            let sx = (x as i64 * iw as i64 / w as i64) as i32;
+            let o = base + sx as usize * bypp;
+            if o + 2 < len {
+                dst[(y * w + x) as usize] =
+                    ((buf[o + 2] as u32) << 16) | ((buf[o + 1] as u32) << 8) | buf[o] as u32;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    console_printf(b"[gui-shell] wallpaper: WALL.BMP %d x %d decoded (scaled to %d x %d)\n\0"
+        .as_ptr(), iw as i64, ih_abs as i64, w as i64, h as i64);
+    true
 }
 
 /// 任务管理器: static labels + two bars. The numbers are live (see
@@ -2448,7 +2753,14 @@ pub fn draw_live(s: &mut Surface<'_>, accent: u32, wx: i32, wy: i32, w: i32, h: 
     }
     let x0 = wx + PAD;
     let x1 = wx + w - PAD;
-    let secs = (crate::shell_tick() / 100u64) as u32;
+    /* v0.72 BUGFIX: the live numbers must come from the frame's pinned time, not
+     * from a fresh shell_tick() read. A damage frame repaints only some
+     * rectangles and the oracle then repaints the whole screen ~50-100 ms later;
+     * if that crossed a second boundary the two passes drew different digits and
+     * the damage oracle reported a MISMATCH (real failure, caught by
+     * guishell_damage_acceptance.py). now_ms is ctx.live_now, which shell_step
+     * pins to the integer second. */
+    let secs = now_ms / 1000;
     /* Deterministic "load": a real measurement would need instrumentation the
      * shell does not have, and a constant would be honest but dead. This is
      * documented as synthetic in the report. */

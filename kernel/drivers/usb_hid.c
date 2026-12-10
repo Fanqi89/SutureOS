@@ -43,11 +43,12 @@
 
 #include "usb_hid.h"
 #include "usb_ehci.h"
+#include "mb_kbd.h"     /* mbos_kbd_inject_scancode(): the PS/2 input path */
+#include "mb_mouse.h"   /* mbos_mouse_inject_report(): the PS/2 pointer   */
 
 #define HID_MAX_DEV       USB_HID_MAX_DEV
 #define HID_EVQ_LEN       32
-#define HID_CHARQ_LEN     16
-#define HID_REPORT_MAX    8
+#define HID_REPORT_MAX    USB_HID_REPORT_MAX
 #define HID_MAX_PORTS     16
 
 /* A NAKed interrupt-IN qTD never completes, so this is the "nothing pending"
@@ -112,13 +113,6 @@ static struct usb_hid_dev g_dev[HID_MAX_DEV];
 static usb_hid_event_t    g_evq[HID_EVQ_LEN];
 static int  g_ev_head;
 static int  g_ev_tail;
-/* Decoded characters (Enter = '\n', Backspace = '\b', Tab = '\t') for the
- * shell's input ring: without this a machine that has only a USB keyboard has
- * no way to type at all. Small on purpose - the shell drains it every
- * iteration and dropping is better than blocking the poller. */
-static char g_charq[HID_CHARQ_LEN];
-static int  g_ch_head;
-static int  g_ch_tail;
 static int  g_inited;
 static int  g_no_controller;
 static uint8_t  g_port_ccs[HID_MAX_PORTS + 1u];   /* last seen CCS per port */
@@ -209,54 +203,152 @@ static int hid_pop(usb_hid_event_t *out)
     return 1;
 }
 
-/* Queue one decoded character for the shell (see usb_hid_take_char()). */
-static void hid_push_char(char c)
-{
-    int next = (g_ch_head + 1) % HID_CHARQ_LEN;
+/* ===================== HID usage -> PS/2 set-1 =====================
+ * A boot keyboard report carries HID usage ids; the whole rest of the kernel
+ * (shell, GUI, wl_keyboard) consumes PS/2 set-1 scancodes through
+ * kernel/drivers/mb_kbd.c. Translating here is what makes USB input
+ * indistinguishable from PS/2 input downstream.
+ *
+ * The table is the standard set-1 code of the same physical key, so shift/ctrl
+ * handling, the E0 prefix and the Ctrl+<letter> folding are done once, by the
+ * PS/2 decoder, for both sources. Usage ids with no entry (e.g. PrintScreen,
+ * Pause) are dropped instead of being guessed. 0 in the value column means
+ * "not mapped"; extended keys carry the 0xE0 prefix byte. */
+static const uint8_t g_ps2_sc[0x80] = {
+    [0x04] = 0x1E, [0x05] = 0x30, [0x06] = 0x2E, [0x07] = 0x20,
+    [0x08] = 0x12, [0x09] = 0x21, [0x0A] = 0x22, [0x0B] = 0x23,
+    [0x0C] = 0x17, [0x0D] = 0x24, [0x0E] = 0x25, [0x0F] = 0x26,
+    [0x10] = 0x32, [0x11] = 0x31, [0x12] = 0x18, [0x13] = 0x19,
+    [0x14] = 0x10, [0x15] = 0x13, [0x16] = 0x1F, [0x17] = 0x14,
+    [0x18] = 0x16, [0x19] = 0x2F, [0x1A] = 0x11, [0x1B] = 0x2D,
+    [0x1C] = 0x15, [0x1D] = 0x2C,                     /* a .. z        */
+    [0x1E] = 0x02, [0x1F] = 0x03, [0x20] = 0x04, [0x21] = 0x05,
+    [0x22] = 0x06, [0x23] = 0x07, [0x24] = 0x08, [0x25] = 0x09,
+    [0x26] = 0x0A, [0x27] = 0x0B,                     /* 1 .. 9, 0     */
+    [0x28] = 0x1C,                                    /* Enter         */
+    [0x29] = 0x01,                                    /* Escape        */
+    [0x2A] = 0x0E,                                    /* Backspace     */
+    [0x2B] = 0x0F,                                    /* Tab           */
+    [0x2C] = 0x39,                                    /* Space         */
+    [0x2D] = 0x0C, [0x2E] = 0x0D,                     /* - =           */
+    [0x2F] = 0x1A, [0x30] = 0x1B,                     /* [ ]           */
+    [0x31] = 0x2B,                                    /* \             */
+    [0x33] = 0x27, [0x34] = 0x28, [0x35] = 0x29,      /* ; ' `         */
+    [0x36] = 0x33, [0x37] = 0x34, [0x38] = 0x35,      /* , . /         */
+    [0x39] = 0x3A,                                    /* Caps Lock     */
+    [0x3A] = 0x3B, [0x3B] = 0x3C, [0x3C] = 0x3D, [0x3D] = 0x3E,
+    [0x3E] = 0x3F, [0x3F] = 0x40, [0x40] = 0x41, [0x41] = 0x42,
+    [0x42] = 0x43, [0x43] = 0x44,                     /* F1 .. F10     */
+    [0x44] = 0x57, [0x45] = 0x58,                     /* F11, F12      */
+    [0x47] = 0x46,                                    /* Scroll Lock   */
+    [0x49] = 0x52, [0x4A] = 0x47, [0x4B] = 0x49,      /* Ins Home PgUp */
+    [0x4C] = 0x53, [0x4D] = 0x4F, [0x4E] = 0x51,      /* Del End PgDn  */
+    [0x4F] = 0x4D, [0x50] = 0x4B, [0x51] = 0x50,      /* Right L Down  */
+    [0x52] = 0x48,                                    /* Up            */
+    [0x53] = 0x45,                                    /* Num Lock      */
+    [0x54] = 0x35, [0x55] = 0x37, [0x56] = 0x4A, [0x57] = 0x4E,
+    [0x58] = 0x1C,                                    /* KP / * - + Ent*/
+    [0x59] = 0x4F, [0x5A] = 0x50, [0x5B] = 0x51,      /* KP 1 2 3      */
+    [0x5C] = 0x4B, [0x5D] = 0x4C, [0x5E] = 0x4D,      /* KP 4 5 6      */
+    [0x5F] = 0x47, [0x60] = 0x48, [0x61] = 0x49,      /* KP 7 8 9      */
+    [0x62] = 0x52, [0x63] = 0x53, [0x64] = 0x2B,      /* KP 0 . NonUS \*/
+    [0x65] = 0x5D, [0x67] = 0x59,                     /* Menu, KP =    */
+};
 
-    if (next == g_ch_tail)
-        return;                     /* full: drop, never block the poller */
-    g_charq[g_ch_head] = c;
-    g_ch_head = next;
+/* 1 = this usage is an E0-prefixed (extended) set-1 key. */
+static const uint8_t g_ps2_e0[0x80] = {
+    [0x49] = 1, [0x4A] = 1, [0x4B] = 1, [0x4C] = 1, [0x4D] = 1,
+    [0x4E] = 1, [0x4F] = 1, [0x50] = 1, [0x51] = 1, [0x52] = 1,
+    [0x54] = 1, [0x58] = 1, [0x65] = 1,
+};
+
+static int hid_usage_to_ps2(uint8_t usage, uint8_t *sc, uint8_t *e0)
+{
+    if (usage >= 0xE0u && usage <= 0xE7u) {          /* modifier byte bits */
+        static const uint8_t mod_sc[8] = { 0x1D, 0x2A, 0x38, 0x5B,
+                                           0x1D, 0x36, 0x38, 0x5C };
+        static const uint8_t mod_e0[8] = { 0, 0, 0, 1, 1, 0, 1, 1 };
+        *sc = mod_sc[usage - 0xE0u];
+        *e0 = mod_e0[usage - 0xE0u];
+        return 1;
+    }
+    if (usage >= 0x80u || g_ps2_sc[usage] == 0u)
+        return 0;
+    *sc = g_ps2_sc[usage];
+    *e0 = g_ps2_e0[usage];
+    return 1;
 }
 
-int usb_hid_take_char(void)
+/* Queue one set-1 make/break sequence (the E0 prefix is its own byte, exactly
+ * as a PS/2 keyboard would send it). Returns the number of bytes queued. */
+static int hid_inject_usage(uint8_t usage, int down)
 {
-    char c;
+    uint8_t sc = 0;
+    uint8_t e0 = 0;
 
-    if (g_ch_tail == g_ch_head)
+    if (!hid_usage_to_ps2(usage, &sc, &e0))
         return 0;
-    c = g_charq[g_ch_tail];
-    g_ch_tail = (g_ch_tail + 1) % HID_CHARQ_LEN;
-    return (int)(unsigned char)c;
+    if (e0)
+        mbos_kbd_inject_scancode(0xE0u);
+    mbos_kbd_inject_scancode(down ? sc : (uint8_t)(sc | 0x80u));
+    return e0 ? 2 : 1;
 }
 
 /* ===================== report decoding ===================== */
 
 /* Boot keyboard report (8 bytes): [0] modifiers, [1] reserved, [2..7] usages.
- * Keys present now but absent in the previous report are the "key down"
- * events: that is the de-duplication a boot keyboard needs, because the device
- * re-sends the whole key set on every change. */
-static void hid_decode_keyboard(struct usb_hid_dev *d, const uint8_t *rep,
-                                uint32_t len)
+ * The device re-sends the whole key set on every change, so a key is "pressed"
+ * when it is present now and was absent in the previous report. Modifier bits
+ * are injected before the keys of the same report, so Shift is down by the time
+ * the letter it modifies reaches the decoder. */
+static int hid_ingest_keyboard(int index, const uint8_t *rep, uint32_t len,
+                               uint8_t last[USB_HID_REPORT_MAX])
 {
-    uint8_t full[HID_REPORT_MAX];
+    uint8_t full[USB_HID_REPORT_MAX];
+    uint8_t prev[USB_HID_REPORT_MAX];
     uint8_t mods;
     uint32_t i;
     uint32_t j;
+    int injected = 0;
 
     memset(full, 0, sizeof(full));
-    memcpy(full, rep, hid_min_u32(len, HID_REPORT_MAX));
+    memcpy(full, rep, hid_min_u32(len, USB_HID_REPORT_MAX));
+    memcpy(prev, last, USB_HID_REPORT_MAX);
     mods = full[0];
 
-    for (i = 2; i < HID_REPORT_MAX; i++) {
-        uint8_t k = full[i];
+    for (i = 0; i < 8u; i++) {
+        const uint8_t usage = (uint8_t)(0xE0u + i);
+        const int was = (int)((prev[0] >> i) & 1u);
+        const int now = (int)((mods >> i) & 1u);
+
+        if (now != was)
+            injected += hid_inject_usage(usage, now);
+    }
+
+    /* Releases first, then presses: one report can carry both. */
+    for (i = 2; i < USB_HID_REPORT_MAX; i++) {
+        const uint8_t k = prev[i];
+        int still = 0;
+
+        if (k == 0u || k == 1u)
+            continue;
+        for (j = 2; j < USB_HID_REPORT_MAX; j++) {
+            if (full[j] == k) {
+                still = 1;
+                break;
+            }
+        }
+        if (!still)
+            injected += hid_inject_usage(k, 0);
+    }
+    for (i = 2; i < USB_HID_REPORT_MAX; i++) {
+        const uint8_t k = full[i];
         int was = 0;
 
-        if (k == 0u || k == 1u)          /* 0 = empty slot, 1 = rollover */
+        if (k == 0u || k == 1u)              /* 0 = empty, 1 = rollover error */
             continue;
-        for (j = 2; j < HID_REPORT_MAX; j++) {
-            if (d->last[j] == k) {
+        for (j = 2; j < USB_HID_REPORT_MAX; j++) {
+            if (prev[j] == k) {
                 was = 1;
                 break;
             }
@@ -266,18 +358,15 @@ static void hid_decode_keyboard(struct usb_hid_dev *d, const uint8_t *rep,
 
         {
             usb_hid_event_t ev;
-            char ascii = hid_kbd_ascii(k, mods);
+            const char ascii = hid_kbd_ascii(k, mods);
 
             memset(&ev, 0, sizeof(ev));
             ev.kind = USB_HID_EV_KEY;
-            ev.index = d->index;
+            ev.index = index;
             ev.keycode = k;
             ev.mods = mods;
             ev.ascii = (ascii >= 32 && ascii < 127) ? ascii : 0;
             hid_emit(&ev);
-            /* Enter/Backspace/Tab/letters also become shell input. */
-            if (ascii != 0)
-                hid_push_char(ascii);
 
             if (g_key_logs < HID_LOG_LIMIT) {
                 g_key_logs++;
@@ -287,31 +376,35 @@ static void hid_decode_keyboard(struct usb_hid_dev *d, const uint8_t *rep,
                                (uint64_t)mods);
             }
         }
+        injected += hid_inject_usage(k, 1);
     }
 
-    memcpy(d->last, full, sizeof(d->last));
+    memcpy(last, full, USB_HID_REPORT_MAX);
+    return injected;
 }
 
-/* Boot mouse report (3 bytes): [0] buttons, [1] signed dx, [2] signed dy. */
-static void hid_decode_mouse(struct usb_hid_dev *d, const uint8_t *rep,
-                             uint32_t len)
+/* Boot mouse report (3 bytes): [0] buttons, [1] signed dx, [2] signed dy.
+ * The deltas are handed to the PS/2 pointer state (mb_mouse.c), which owns the
+ * button-edge queue, the click queue and the wheel accumulator. */
+static int hid_ingest_mouse(int index, const uint8_t *rep, uint32_t len,
+                            uint8_t *last_buttons)
 {
     uint8_t buttons;
     int8_t dx;
     int8_t dy;
 
     if (len < 3u)
-        return;
-    buttons = rep[0];
+        return 0;
+    buttons = (uint8_t)(rep[0] & 0x07u);
     dx = (int8_t)rep[1];
     dy = (int8_t)rep[2];
 
-    if (dx != 0 || dy != 0 || buttons != d->last_buttons) {
+    if (dx != 0 || dy != 0 || buttons != *last_buttons) {
         usb_hid_event_t ev;
 
         memset(&ev, 0, sizeof(ev));
         ev.kind = USB_HID_EV_MOUSE;
-        ev.index = d->index;
+        ev.index = index;
         ev.buttons = buttons;
         ev.dx = dx;
         ev.dy = dy;
@@ -322,11 +415,29 @@ static void hid_decode_mouse(struct usb_hid_dev *d, const uint8_t *rep,
             console_printf("[usb-hid] mouse dx=%d dy=%d btn=%u\n",
                            (int64_t)dx, (int64_t)dy, (uint64_t)buttons);
         }
+        (void)mbos_mouse_inject_report((int)dx, (int)dy, (int)buttons, 0);
     }
-    d->last_buttons = buttons;
-    d->last[0] = buttons;
-    d->last[1] = rep[1];
-    d->last[2] = rep[2];
+    *last_buttons = buttons;
+    return (dx != 0 || dy != 0 || buttons != 0) ? 1 : 0;
+}
+
+int usb_hid_ingest_report(int src, int kind, int index,
+                          const uint8_t *rep, uint32_t len,
+                          uint8_t last[USB_HID_REPORT_MAX],
+                          uint8_t *last_buttons)
+{
+    static uint8_t no_buttons;
+
+    (void)src;              /* the log prefix is shared; callers add their own */
+
+    if (rep == NULL || last == NULL)
+        return 0;
+    if (kind == USB_HID_KIND_KEY)
+        return hid_ingest_keyboard(index, rep, len, last);
+    if (kind == USB_HID_KIND_MOUSE)
+        return hid_ingest_mouse(index, rep, len,
+                                last_buttons ? last_buttons : &no_buttons);
+    return 0;
 }
 
 /* ===================== one interrupt IN transfer ===================== */
@@ -349,10 +460,8 @@ static void hid_poll_dev(struct usb_hid_dev *d)
     if (n == 0)
         return;
 
-    if (d->kind == USB_HID_KIND_KEY)
-        hid_decode_keyboard(d, rep, (uint32_t)n);
-    else if (d->kind == USB_HID_KIND_MOUSE)
-        hid_decode_mouse(d, rep, (uint32_t)n);
+    (void)usb_hid_ingest_report(USB_HID_SRC_EHCI, d->kind, d->index, rep,
+                                (uint32_t)n, d->last, &d->last_buttons);
 }
 
 /* ===================== enumeration ===================== */

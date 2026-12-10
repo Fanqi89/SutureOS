@@ -80,6 +80,20 @@ def mean_brightness(px, x0, y0, x1, y1):
     return tot / (3.0 * max(1, n))
 
 
+def count_dark(px, x0, y0, x1, y1, thr=80):
+    """Pixels whose channel sum is below `thr`.
+
+    v0.72's settings page draws opaque dark cards (0x0b1220) on a bright frosted
+    panel; the glass wallpaper alone never gets that dark (sum ~95)."""
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            p = px[x, y]
+            if p[0] + p[1] + p[2] < thr:
+                n += 1
+    return n
+
+
 def icon_stats(px, x, y0):
     """Colours + top/bottom brightness of a 22x22 menu icon."""
     colours = set()
@@ -189,10 +203,19 @@ def main():
         dump('base')
         base = load('base')
         bpx = base.load()
-        check('window 0 painted', mean_brightness(bpx, WIN0[0] + 40, WIN0[1] + 40,
-                                                  WIN0[0] + 380, WIN0[1] + 260) > 90,
-              'mean %.1f' % mean_brightness(bpx, WIN0[0] + 40, WIN0[1] + 40,
-                                            WIN0[0] + 380, WIN0[1] + 260))
+        # v0.72: 系统设置 is a frosted glass panel (measured mean ~81, darker
+        # than the bright wallpaper blob outside it), and its page is drawn with
+        # opaque dark cards (0x0b1220). "Painted" therefore means: the cards and
+        # their text are there, while the same check on bare wallpaper is empty.
+        _body_dark = count_dark(bpx, WIN0[0] + 40, WIN0[1] + 40,
+                                WIN0[0] + 380, WIN0[1] + 260)
+        _wall_dark = count_dark(bpx, 620, 150, 720, 280)
+        check('window 0 painted (settings cards on the frosted panel)',
+              _body_dark > 1000 and _wall_dark == 0,
+              'dark px body=%d wallpaper=%d, mean %.1f'
+              % (_body_dark, _wall_dark,
+                 mean_brightness(bpx, WIN0[0] + 40, WIN0[1] + 40,
+                                 WIN0[0] + 380, WIN0[1] + 260)))
         check('window 1 painted', mean_brightness(bpx, WIN1[0] + 30, WIN1[1] + 40,
                                                   WIN1[0] + 360, WIN1[1] + 220) > 80,
               'mean %.1f' % mean_brightness(bpx, WIN1[0] + 30, WIN1[1] + 40,
@@ -223,11 +246,13 @@ def main():
         for k in range(4):
             y = MENU[1] + 46 + k * MENU_ITEM_H
             stats.append(icon_stats(mpx, ICON_X, y + 8))
-        # v0.70: the icon set is flat on purpose (ConlyesOS redraw) - a plate has
-        # no specular top and no shaded bottom, so the old top>bottom+4 assertion
-        # is inverted into "the plate really is flat".
-        check('start-menu icons are flat accent plates (no fake lighting)',
-              all(abs(top - bot) <= 8 for (_c, top, bot) in stats),
+        # v0.72: the icon plate follows the desktop style. The default desktop
+        # is glass, whose plate is the pseudo-3D disc - a specular band near the
+        # top and a dark bottom rim - so the icon must be lit from above again
+        # (the flat/contrast plate without any lighting is asserted by
+        # gui_style_switch_acceptance.py after it switches styles).
+        check('glass app icons are lit from above (top > bottom + 4)',
+              all(top > bot + 4 for (_c, top, bot) in stats),
               'top/bottom brightness: ' +
               ', '.join('%.0f/%.0f' % (t, b) for (_c, t, b) in stats))
         white = []
@@ -240,9 +265,9 @@ def main():
                     if p[0] > 200 and p[1] > 200 and p[2] > 200:
                         cnt += 1
             white.append(cnt)
-        check('each flat plate still carries a white glyph', all(n >= 12 for n in white),
+        check('each icon still carries a white glyph', all(n >= 12 for n in white),
               'white glyph pixels: %s' % white)
-        check('start-menu icons are anti-aliased plates (many shades, not 1 colour)',
+        check('start-menu icons are anti-aliased discs (many shades, not 1 colour)',
               all(len(c) >= 4 for (c, _t, _b) in stats),
               'distinct colours per icon: %s' % [len(c) for (c, _t, _b) in stats])
         means = []

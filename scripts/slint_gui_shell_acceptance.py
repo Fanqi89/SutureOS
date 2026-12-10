@@ -10,8 +10,11 @@ shell:
   * dragging a window by its title bar moves it (log + pixels)
   * clicking the taskbar button of the focused window minimises it, clicking
     again restores it (log + pixels)
-  * double clicking a taskbar button maximises the window (fills the screen
-    above the taskbar)
+  * v0.72: a double click on a taskbar button never maximises - the first click
+    pops a hidden/behind window back, the second minimises it (the user asked
+    for minimise/restore only)
+  * v0.72: maximise is driven from the title-bar control (the middle of the
+    three 22 px buttons) and still runs the 4-frame scale transition
   * the start button opens the start menu (log + pixels)
   * ESC leaves the loop and the terminal comes back
 
@@ -41,11 +44,27 @@ WIN1 = (470, 300, 400, 260)
 START_BTN = (8, TASKBAR_Y + 5, 34, 28)
 WB0 = (250, 96)                 # first window button (v0.68: pinned section is 50..242)
 WB1 = (354, 96)                 # second one
+TITLE_H = 30                      # shell.rs/apps.rs window title height
 MENU = (12, TASKBAR_Y - 324 - 8, 300, 324)
 MENU_ITEM0_Y = MENU[1] + 46
 MENU_ITEM_H = 44
 WIN2 = (210, 430, 360, 240)      # 图片查看器 (opened from the start menu)
 WIN3 = (560, 180, 330, 230)      # 文本编辑器
+
+
+def title_control(w, idx):
+    """Centre of title-bar control `idx` (0 minimise, 1 maximise, 2 close).
+
+    Mirrors shell.rs control_rect(): three 22x22 buttons at w.x + w.w - 77,
+    w.y + 4, 4 px apart.
+    """
+    bx = w[0] + w[2] - 3 - 3 * 22 - 2 * 4
+    by = w[1] + (30 - 22) // 2
+    return (bx + idx * (22 + 4) + 11, by + 11)
+
+
+MAX_WIN1 = title_control(WIN1, 1)          # normal-size window 1
+MAX_FULL = title_control((0, 0, SCREEN_W, TASKBAR_Y), 1)   # maximised geometry
 
 
 class Qmp:
@@ -86,6 +105,33 @@ class Qmp:
     def hmp(self, line):
         r = self.cmd('human-monitor-command', **{'command-line': line})
         return (r.get('return') or '').strip()
+
+
+def count_dark(px, x0, y0, x1, y1, thr=80):
+    """Pixels whose channel sum is below `thr` - v0.72's settings rows are
+    opaque dark cards (0x0b1220, sum ~= 62) on a bright frosted panel; the bare
+    glass wallpaper never goes that dark (measured sum ~= 95)."""
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            p = px[x, y]
+            if p[0] + p[1] + p[2] < thr:
+                n += 1
+    return n
+
+
+def diff_region(im1, im2, box, step=2):
+    """Mean absolute channel difference between two frames over a region."""
+    x0, y0, x1, y1 = box
+    p1, p2 = im1.load(), im2.load()
+    d = 0
+    n = 0
+    for y in range(y0, y1, step):
+        for x in range(x0, x1, step):
+            a, b = p1[x, y], p2[x, y]
+            d += abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+            n += 1
+    return d / float(max(1, n))
 
 
 def mean_brightness(px, x0, y0, x1, y1, step=4):
@@ -231,8 +277,18 @@ def main():
                           and px[512, TASKBAR_Y + 20] != px[512, TASKBAR_Y - 6])
         if base is not None:
             bpx = base.load()
-            check('window 0 body painted', mean_brightness(bpx, 200, 150, 540, 360) > 90,
-                  'mean %.1f' % mean_brightness(bpx, 200, 150, 540, 360))
+            # v0.72: the glass body is a frosted panel (measured mean ~78,
+            # DARKER than the bright wallpaper blob region outside it), so a
+            # brightness threshold alone would be meaningless. The body is
+            # proven by its own content: the three opaque dark settings cards
+            # (0x0b1220) plus text; the uncovered wallpaper has neither.
+            _body_dark = count_dark(bpx, 200, 150, 540, 360)
+            _wall_dark = count_dark(bpx, 620, 150, 720, 280)
+            check('window 0 body painted (settings cards on the frosted panel)',
+                  _body_dark > 1000 and _wall_dark == 0,
+                  'dark px body=%d wallpaper=%d, mean %.1f'
+                  % (_body_dark, _wall_dark,
+                     mean_brightness(bpx, 200, 150, 540, 360)))
             check('window 1 body painted', mean_brightness(bpx, 520, 350, 840, 520) > 80,
                   'mean %.1f' % mean_brightness(bpx, 520, 350, 840, 520))
             check('taskbar is painted at the bottom', bpx[512, TASKBAR_Y + 10] != bpx[512, TASKBAR_Y - 6],
@@ -301,52 +357,92 @@ def main():
         DRAG_REGION = (620, 150, 720, 280)      # wallpaper before, window after
         dragged = dump_until('drag', lambda px: mean_brightness(px, *DRAG_REGION) > 90)
         if base is not None and dragged is not None:
-            bpx, dpx = base.load(), dragged.load()
+            _moved = diff_region(base, dragged, DRAG_REGION)
             check('window 0 moved right after the drag',
-                  mean_brightness(dpx, *DRAG_REGION) >
-                  mean_brightness(bpx, *DRAG_REGION) + 30,
-                  'after %.1f vs before %.1f' %
-                  (mean_brightness(dpx, *DRAG_REGION),
-                   mean_brightness(bpx, *DRAG_REGION)))
+                  _moved > 20.0,
+                  'region delta %.1f (before %.1f / after %.1f)'
+                  % (_moved, mean_brightness(base.load(), *DRAG_REGION),
+                     mean_brightness(dragged.load(), *DRAG_REGION)))
 
         # ---- (3) minimise / restore through the taskbar ----------------------
         move_to(WB0[0] + WB0[1] // 2, TASKBAR_Y + 18)
         click()
         check('taskbar click minimised the focused window',
               wait_for('[gui-shell] minimize', 40))
-        minimised = dump_until('min', lambda px: mean_brightness(px, *DRAG_REGION) < 90)
-        if minimised is not None:
+        # the wallpaper (measured mean ~99) is what is left when the window
+        # (frosted body, ~67) is gone - sample it without a brightness direction
+        minimised = dump_until('min', lambda px: mean_brightness(px, *DRAG_REGION) > 90)
+        if minimised is not None and base is not None and dragged is not None:
             code = log_text()
+            _back = diff_region(base, minimised, DRAG_REGION)
+            _gone = diff_region(dragged, minimised, DRAG_REGION)
             check('minimised window is gone from the desktop',
-                  mean_brightness(minimised.load(), *DRAG_REGION) <
-                  mean_brightness(dragged.load(), *DRAG_REGION) - 20,
-                  'mean %.1f (was %.1f)' % (mean_brightness(minimised.load(), *DRAG_REGION),
-                                            mean_brightness(dragged.load(), *DRAG_REGION)))
+                  _back < 8.0 and _gone > 20.0,
+                  'delta vs desktop %.1f / vs window %.1f' % (_back, _gone))
             check('minimise log line reports the window', 'minimize 0' in code)
 
-        # a second click inside the 1500 ms double-click window would MAXIMISE
-        # the window instead of restoring it, so space the restore click out
+        # Wait for the 2-frame minimise animation to finish before clicking
+        # again: a click that lands while it is still running re-arms the
+        # minimise instead of restoring (v0.72 has no taskbar double-click
+        # maximise any more, but the deferred-action window still exists).
         time.sleep(1.7)
         click()
         check('taskbar click restored it', wait_for('[gui-shell] restore focus', 40))
-        restored = dump_until('restore', lambda px: mean_brightness(px, *DRAG_REGION) > 90)
-        if restored is not None:
+        restored = dump_until('restore', lambda px: mean_brightness(px, *DRAG_REGION) < 80)
+        if restored is not None and dragged is not None and base is not None:
+            # The restored window is re-rendered through the live acrylic, which
+            # re-samples its backdrop after a minimise/restore cycle (v0.72: the
+            # glass shows what is under it), so it is not byte-identical to the
+            # dragged frame - but it must be far closer to it than to the bare
+            # desktop, and the frosted body with its rows must be back.
+            _same = diff_region(dragged, restored, DRAG_REGION)
+            _bare = diff_region(base, restored, DRAG_REGION)
             check('restored window is back on screen',
-                  mean_brightness(restored.load(), *DRAG_REGION) > 90,
-                  'mean %.1f' % mean_brightness(restored.load(), *DRAG_REGION))
+                  _same < 25.0 and _bare > 30.0,
+                  'delta vs window %.1f / vs desktop %.1f' % (_same, _bare))
 
-        # ---- (4) maximise window 1 by double clicking its taskbar button -----
+        # ---- (4) taskbar click semantics (v0.72): never maximise -------------
+        # User requirement: a click on a running app's taskbar button only
+        # minimises it, or pops it back when it is hidden/behind. Maximise is
+        # NOT a taskbar gesture any more (it lives on the title-bar control).
         def fast_click():
             q.hmp('mouse_button 1')
             time.sleep(0.06)
             q.hmp('mouse_button 0')
             time.sleep(0.07)
 
+        _before_dbl = len(log_text())
         move_to(WB1[0] + WB1[1] // 2, TASKBAR_Y + 18)
         fast_click()
         fast_click()
-        check('double click on the taskbar maximised the window',
-              wait_for('[gui-shell] maximize', 60))
+        time.sleep(2.4)
+        _dbl = log_text()[_before_dbl:]
+        check('a double click on a taskbar button never maximises',
+              '[gui-shell] maximize' not in _dbl
+              and '[gui-shell] ctx act maximize' not in _dbl,
+              'no maximize log line in the double click')
+        check('the first click popped window 1 back, the second minimised it',
+              '[gui-shell] restore focus 1' in _dbl
+              and ('[gui-shell] minimize 1' in _dbl
+                   or '[gui-shell] anim minimize 1' in _dbl),
+              'restore focus 1 + minimize 1')
+        nomax = dump_until('nomax', lambda px: True, tries=1)
+        if base is not None and nomax is not None:
+            _tl_base = mean_brightness(base.load(), 20, 20, 200, 200)
+            _tl_now = mean_brightness(nomax.load(), 20, 20, 200, 200)
+            check('the screen top-left is still desktop (no full-screen window)',
+                  abs(_tl_now - _tl_base) < 40,
+                  'top-left mean %.1f (desktop %.1f)' % (_tl_now, _tl_base))
+        move_to(WB1[0] + WB1[1] // 2, TASKBAR_Y + 18)
+        click()
+        check('a single taskbar click restored the minimised window',
+              wait_for('[gui-shell] restore focus 1', 40))
+
+        # ---- (5) maximise / restore through the title-bar control -----------
+        move_to(MAX_WIN1[0], MAX_WIN1[1])
+        click()
+        check('the title-bar control maximised window 1',
+              wait_for('[gui-shell] maximize 1', 60))
         maximised = dump_until('max', lambda px: mean_brightness(px, 20, 20, 200, 200) > 80)
         check('maximise runs a real geometry transition (not a pop)',
               '[gui-shell] scale begin 1 1' in log_text(),
@@ -365,11 +461,11 @@ def main():
             check('taskbar still on top of the maximised window',
                   maximised.load()[512, TASKBAR_Y + 10] != maximised.load()[512, TASKBAR_Y - 6])
 
-        # double click the same taskbar button again -> restore the normal size
-        move_to(WB1[0] + WB1[1] // 2, TASKBAR_Y + 18)
-        fast_click()
-        fast_click()
-        check('double click again restored the maximised window',
+        # the control moved to the screen's top-right corner while maximised:
+        # click it again to restore the normal geometry
+        move_to(MAX_FULL[0], MAX_FULL[1])
+        click()
+        check('the title-bar control restored the maximised window',
               wait_for('[gui-shell] restore 1', 60))
         check('restore transitions back to the normal geometry',
               '[gui-shell] scale begin 1 2' in log_text(),
@@ -506,31 +602,33 @@ def main():
               'log line "[gui-shell] idle: frame skipped (nothing changed)"' if idle_ok else 'no idle log')
 
         # ---- (9) per-window keyboard focus + editable line (v0.58.0) ---------
-        # window 0's live position comes from the drag log (it was moved in (2))
-        _drag_end = re.findall(r'drag end (\d+) (\d+)', log_text())
-        wx, wy = ((int(_drag_end[-1][0]), int(_drag_end[-1][1]))
-                  if _drag_end else (WIN0[0], WIN0[1]))
-        move_to(wx + 200, wy + 150)
+        # v0.72: 系统设置 (window 0) is a click-driven window and deliberately
+        # draws NO free-text band (apps.rs paints its own hint line there), so
+        # the editable-line checks use window 1 (任务管理器), a plain window that
+        # still gets the band (gui_keyowners_acceptance.py asserts this too).
+        move_to(WB1[0] + WB1[1] // 2, TASKBAR_Y + 18)
+        click()
+        check('taskbar click restored window 1 for the typing test',
+              wait_for('[gui-shell] restore focus 1', 40))
+        move_to(WIN1[0] + 120, WIN1[1] + 160)
         click()
         time.sleep(0.9)
         check('clicking a window gives it the keyboard focus',
-              wait_for('[gui-shell] focus 0', 40), 'log line "[gui-shell] focus 0"')
+              wait_for('[gui-shell] focus 1', 40), 'log line "[gui-shell] focus 1"')
         kbd0 = dump_until('kbd0', lambda px: True)
         for _ch in 'hello':
             key(_ch, 0.16)               # back-to-back keys can be dropped
         time.sleep(1.2)
 
-        # v0.71: 系统设置 draws its input hint at the *bottom* of the body (the
-        # default TITLE_H+104 position sat on top of the clickable 外观风格 row),
-        # so the band this check samples has to follow it.
-        band_y0 = wy + WIN0[3] - 46
-        band_y1 = wy + WIN0[3] - 6
+        # v0.58: the band sits at w.y + TITLE_H + 104 inside the focused window.
+        band_y0 = WIN1[1] + TITLE_H + 104 - 6
+        band_y1 = band_y0 + 28
 
         def diff_band(im1, im2):
             p1, p2 = im1.load(), im2.load()
             n = 0
             for yy in range(band_y0, min(band_y1, SCREEN_H)):
-                for xx in range(wx + 60, min(wx + 300, SCREEN_W)):
+                for xx in range(WIN1[0] + 60, min(WIN1[0] + 300, SCREEN_W)):
                     a, b = p1[xx, yy], p2[xx, yy]
                     if abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) > 20:
                         n += 1
@@ -549,8 +647,8 @@ def main():
               changed > 120, '%d px changed in the input band' % changed)
         key('ret')
         check('Enter commits the typed line to the log',
-              wait_for('[gui-shell] input win=0 text=hello', 40),
-              'log line "[gui-shell] input win=0 text=hello"')
+              wait_for('[gui-shell] input win=1 text=hello', 40),
+              'log line "[gui-shell] input win=1 text=hello"')
         typ('xy')
         time.sleep(0.5)
         key('backspace')

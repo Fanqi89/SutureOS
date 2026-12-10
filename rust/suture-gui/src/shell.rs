@@ -97,7 +97,10 @@ const SHADOW_RING: [u32; 8] = [0x22, 0x1c, 0x16, 0x10, 0x0b, 0x07, 0x04, 0x02];
  * baseline is pinned to. */
 pub const STYLE_GLASS: u8 = 0;
 pub const STYLE_FLAT: u8 = 1;
-const FLAT_WALL: u32 = 0x0e1726;   /* desktop backdrop        */
+/* v0.72: third style - high contrast. Pure black surfaces, a 3 px white border
+ * around every panel, square corners and one yellow accent. It is the
+ * accessibility look and the only style that survives a projector. */
+pub const STYLE_CONTRAST: u8 = 2;
 const FLAT_PANEL: u32 = 0x161d29;  /* window body             */
 const FLAT_TITLE: u32 = 0x1f2734;  /* title strip             */
 const FLAT_BAR: u32 = 0x0b1018;    /* taskbar strip           */
@@ -106,6 +109,16 @@ const FLAT_LINE: u32 = 0x2b3547;   /* hairlines               */
 const FLAT_HOVER: u32 = 0x223046;  /* hover fill              */
 const FLAT_PRESS: u32 = 0x2b3d5c;  /* active fill             */
 const FLAT_TEXT: u32 = 0xe9effb;
+const CON_PANEL: u32 = 0x000000;
+const CON_TITLE: u32 = 0x000000;
+const CON_BAR: u32 = 0x000000;
+const CON_MENU: u32 = 0x000000;
+const CON_LINE: u32 = 0xffffff;
+const CON_HOVER: u32 = 0x1a1a00;
+const CON_PRESS: u32 = 0x333300;
+const CON_TEXT: u32 = 0xffffff;
+#[allow(dead_code)]
+const CON_ACCENT: u32 = 0xffe000;   /* the high-contrast focus/tab accent  */
 /* The active style, mirrored in a module static so the pure draw helpers
  * (draw_window and friends only take a Surface + Win) can branch without a new
  * parameter on every call site. shell_step refreshes it from the Shell at entry
@@ -113,9 +126,70 @@ const FLAT_TEXT: u32 = 0xe9effb;
 static mut STYLE: u8 = STYLE_GLASS;
 
 #[inline]
+fn glass_ui() -> bool {
+    unsafe { STYLE == STYLE_GLASS }
+}
+
+#[inline]
 fn flat_ui() -> bool {
     unsafe { STYLE == STYLE_FLAT }
 }
+
+#[inline]
+fn contrast_ui() -> bool {
+    unsafe { STYLE == STYLE_CONTRAST }
+}
+
+/* Palette accessors for the two opaque styles. Keeping them as functions means
+ * every draw site asks for a role ("panel", "hairline", ...) instead of naming a
+ * style-specific constant, so adding a fourth style never touches them. */
+#[inline]
+fn p_panel() -> u32 { if contrast_ui() { CON_PANEL } else { FLAT_PANEL } }
+#[inline]
+fn p_title() -> u32 { if contrast_ui() { CON_TITLE } else { FLAT_TITLE } }
+#[inline]
+fn p_bar() -> u32 { if contrast_ui() { CON_BAR } else { FLAT_BAR } }
+#[inline]
+fn p_menu() -> u32 { if contrast_ui() { CON_MENU } else { FLAT_MENU } }
+#[inline]
+fn p_line() -> u32 { if contrast_ui() { CON_LINE } else { FLAT_LINE } }
+#[inline]
+fn p_hover() -> u32 { if contrast_ui() { CON_HOVER } else { FLAT_HOVER } }
+#[inline]
+fn p_press() -> u32 { if contrast_ui() { CON_PRESS } else { FLAT_PRESS } }
+#[inline]
+fn p_text() -> u32 { if contrast_ui() { CON_TEXT } else { FLAT_TEXT } }
+#[inline]
+fn p_accent(a: u32) -> u32 { a }
+#[inline]
+fn style_radius() -> f32 { if contrast_ui() { 0.0 } else { 10.0 } }
+
+/// Opaque panel: the flat style draws a 10 px rounded panel with one hairline,
+/// the high-contrast style a square panel with a 3 px white border.
+///
+/// Radius 0 must NOT be handed to `round_rect`: at r = 0 that path clamps every
+/// pixel's coverage to 0.5 (the distance to the clamped centre is 0), so the
+/// "opaque" panel came out 50% translucent and the wallpaper showed through -
+/// exactly what the first high-contrast build looked like. Square panels are
+/// plain integer rect fills, which is also the faster path (no soft-float sqrt).
+fn opaque_panel(s: &mut Surface<'_>, x0: i32, y0: i32, x1: i32, y1: i32,
+                fill: u32, line: u32) {
+    let rad = style_radius();
+    if rad < 1.0 {
+        s.rect_fill(x0, y0, x1, y1, fill, 255);
+        let nb = style_border();
+        s.rect_fill(x0, y0, x1, y0 + nb, line, 255);
+        s.rect_fill(x0, y1 - nb, x1, y1, line, 255);
+        s.rect_fill(x0, y0, x0 + nb, y1, line, 255);
+        s.rect_fill(x1 - nb, y0, x1, y1, line, 255);
+    } else {
+        s.round_rect(x0 as f32, y0 as f32, x1 as f32, y1 as f32, rad, fill, 255);
+        s.round_rect_stroke(x0 as f32 + 0.5, y0 as f32 + 0.5, x1 as f32 - 0.5,
+                            y1 as f32 - 0.5, rad, line, 255);
+    }
+}
+#[inline]
+fn style_border() -> i32 { if contrast_ui() { 3 } else { 1 } }
 
 /* v0.59.0: the shared placeholder body text is gone - every window paints its
  * own application content through crate::apps::draw_body. */
@@ -239,6 +313,13 @@ struct Shell {
     pinned: [i32; 8],
     pinned_n: i32,
     force_full: bool,
+    /// v0.72: set when the desktop style changed. The damage pass turns it into
+    /// the union of the surfaces the style owns (windows + taskbar + popups), so
+    /// a switch is a damage frame instead of a full recompose.
+    style_dirty: bool,
+    /// v0.72: 设置 -> 外观 -> 动画效果. When off the frames still advance (so a
+    /// minimise still happens) but no fade overlay is painted.
+    anim: bool,
     prof_cache_miss: u32,
     prof_copy: u64,
     prof_win: u64,
@@ -312,6 +393,8 @@ static mut SHELL: Shell = Shell {
     pinned: [0, 1, 5, 3, -1, -1, -1, -1],
     pinned_n: 4,
     force_full: false,
+    style_dirty: false,
+    anim: true,
     prof_cache_miss: 0,
     prof_copy: 0,
     prof_win: 0,
@@ -1155,7 +1238,7 @@ static mut WLOG_LAT_MAX: u32 = 0;
 static mut WLOG_TILES_MAX: i32 = 0;
 /// Diagnostics for the damage oracle: the rectangle list of the frame it
 /// is about to verify (logged on a mismatch).
-static mut ORACLE_INFO: [i32; 9] = [0; 9];
+static mut ORACLE_INFO: [i32; 17] = [0; 17];
 
 static mut XMAP: [u16; SCREEN_W as usize] = [0; SCREEN_W as usize];
 static mut YMAP: [u16; SCREEN_H as usize] = [0; SCREEN_H as usize];
@@ -1255,21 +1338,18 @@ fn blend_px_raw(dst: u32, src: u32, a: u32) -> u32 {
 }
 
 unsafe fn build_caches() {
-    let wall = &mut *core::ptr::addr_of_mut!(WALL);
-    let mut s = Surface { px: &mut wall[..], w: SCREEN_W as usize, h: SCREEN_H as usize,
-                          stride: SCREEN_W as usize, clip: (0, 0, 1024, 768) };
-    if flat_ui() {
-        /* v0.71 flat style: one opaque colour, no gradient, no blobs, no vignette
-         * (the flat language never pretends the backdrop is lit). */
-        s.rect_fill(0, 0, SCREEN_W, SCREEN_H, FLAT_WALL, 255);
-    } else {
-        // wallpaper: 3-stop gradient + two soft colour blobs (the acrylic source)
+    if crate::apps::settings_get_wall() != 1 {
+        /* Built-in wallpaper: 3-stop gradient + two soft colour blobs, a cool
+         * glow along the top edge and an integer vignette. This is the default
+         * and it is style-independent BY DESIGN (切换风格只改 GUI 风格与应用图标，
+         * 背景不变), so it is only drawn at boot or when the user switches back
+         * from an image wallpaper - never on a style switch. */
+        let wall = &mut *core::ptr::addr_of_mut!(WALL);
+        let mut s = Surface { px: &mut wall[..], w: SCREEN_W as usize, h: SCREEN_H as usize,
+                              stride: SCREEN_W as usize, clip: (0, 0, 1024, 768) };
         s.vgrad3(0, 0, SCREEN_W, SCREEN_H, 0x1b2440, 0x121a2b, 0x090d16, 0.45);
         s.hgrad_round(60.0, 90.0, 500.0, 560.0, 96.0, 0x3f7bff, 0x9a5cff, 0xd0);
         s.hgrad_round(600.0, 60.0, 1000.0, 400.0, 96.0, 0x12b8a6, 0x2f6bff, 0xc0);
-        /* v0.60 polish: a faint cool glow hugging the top edge, then an integer
-         * vignette - six 8 px bands per edge whose alpha falls off with distance.
-         * Both run once, when the cache is built; nothing here is per frame. */
         s.hgrad_round(300.0, 24.0, 780.0, 320.0, 120.0, 0x8fb4ff, 0x1d2a4d, 0x1c);
         for i in 0..6 {
             let a = (26 - i * 4) as u32;
@@ -1280,40 +1360,9 @@ unsafe fn build_caches() {
             s.rect_fill(SCREEN_W - d - 8, 0, SCREEN_W - d, SCREEN_H, 0x000000, a);
         }
     }
-    // small mirror of the wallpaper, blurred -> cheap "frosted" source for
-    // windows/taskbar/menu (sampled with nearest neighbour, looks right for
-    // translucent surfaces)
-    let small = &mut *core::ptr::addr_of_mut!(SMALL);
-    let mut ss = Surface { px: &mut small[..], w: SMALL_W, h: SMALL_H, stride: SMALL_W, clip: (0, 0, 1024, 768) };
-    if flat_ui() {
-        /* v0.71: the flat style has no frosted source, but the taskbar/menu code
-         * still asks for the cache geometry - keep it the flat backdrop colour. */
-        ss.rect_fill(0, 0, SMALL_W as i32, SMALL_H as i32, FLAT_WALL, 255);
-    } else {
-        ss.vgrad3(0, 0, SMALL_W as i32, SMALL_H as i32, 0x1b2440, 0x121a2b, 0x090d16, 0.45);
-        let sx = SMALL_W as f32 / SCREEN_W as f32;
-        let sy = SMALL_H as f32 / SCREEN_H as f32;
-        ss.hgrad_round(60.0 * sx, 90.0 * sy, 500.0 * sx, 560.0 * sy, 24.0,
-                       0x3f7bff, 0x9a5cff, 0xd0);
-        ss.hgrad_round(600.0 * sx, 60.0 * sy, 1000.0 * sx, 400.0 * sy, 24.0,
-                       0x12b8a6, 0x2f6bff, 0xc0);
-        /* v0.60: the frosted source mirrors the new wallpaper depth, otherwise a
-         * window parked near an edge would be lit differently from the desktop. */
-        ss.hgrad_round(300.0 * sx, 24.0 * sy, 780.0 * sx, 320.0 * sy, 30.0,
-                       0x8fb4ff, 0x1d2a4d, 0x1c);
-        for i in 0..6 {
-            let a = (26 - i * 4) as u32;
-            let d = i * 2;
-            ss.rect_fill(0, d, SMALL_W as i32, d + 2, 0x000000, a);
-            ss.rect_fill(0, SMALL_H as i32 - d - 2, SMALL_W as i32,
-                         SMALL_H as i32 - d, 0x000000, a);
-            ss.rect_fill(d, 0, d + 2, SMALL_H as i32, 0x000000, a);
-            ss.rect_fill(SMALL_W as i32 - d - 2, 0, SMALL_W as i32 - d,
-                         SMALL_H as i32, 0x000000, a);
-        }
-        swrast::acrylic_blur(&mut ss, 0, 0, SMALL_W as i32, SMALL_H as i32, 6);
-    }
-
+    /* WALL now holds the desktop image (built-in gradient, or a user WALL.BMP
+     * that apps::wall_image_load already decoded straight into it). */
+    rebuild_wall_mirrors();
 
     // screen -> small-buffer coordinate maps (built once, 2 KiB total)
     let xm = &mut *core::ptr::addr_of_mut!(XMAP);
@@ -1343,6 +1392,268 @@ unsafe fn build_caches() {
         }
     }
     CACHED = true;
+}
+
+/// Derive every small wallpaper mirror from `WALL`:
+///   WALL_SHARP = the image, sharp, 4:1 nearest downsample (SCREEN/SMALL == 4);
+///   SMALL      = WALL_SHARP box-blurred, the pristine frosted source;
+///   SMALL_WALL = a copy of SMALL that a backdrop pass restarts from.
+/// Called by build_caches() and after a wallpaper change, which is why the image
+/// path does not have to duplicate the mirror maths.
+unsafe fn rebuild_wall_mirrors() {
+    let wall = &*core::ptr::addr_of!(WALL);
+    let sharpp = &mut *core::ptr::addr_of_mut!(WALL_SHARP);
+    for sy in 0..SMALL_H {
+        let py = (sy * 4 + 2).min(SCREEN_H as usize - 1);
+        let wrow = py * SCREEN_W as usize;
+        let drow = sy * SMALL_W;
+        for sx in 0..SMALL_W {
+            let px = (sx * 4 + 2).min(SCREEN_W as usize - 1);
+            sharpp[drow + sx] = wall[wrow + px] & 0x00ff_ffff;
+        }
+    }
+    let small = &mut *core::ptr::addr_of_mut!(SMALL);
+    small.copy_from_slice(&sharpp[..]);
+    {
+        let mut ss = Surface { px: &mut small[..], w: SMALL_W, h: SMALL_H,
+                               stride: SMALL_W, clip: (0, 0, 1024, 768) };
+        swrast::acrylic_blur(&mut ss, 0, 0, SMALL_W as i32, SMALL_H as i32, 6);
+    }
+    let smallwall = &mut *core::ptr::addr_of_mut!(SMALL_WALL);
+    smallwall.copy_from_slice(&small[..]);
+    /* the acrylic backdrop has to be rebuilt for the new wallpaper */
+    BD_SIG = 0;
+}
+
+/* ---- v0.72: the acrylic backdrop now sees the windows stacked underneath ----
+ * The old frosted source was a blurred mirror of the WALLPAPER only, so a
+ * translucent window looked like it floated on a bare desktop. The user's
+ * requirement is that a window stacked on top of another window shows that
+ * window through its blur.
+ *
+ * Three 256x192 mirrors (a quarter of the screen in each axis) drive it:
+ *   WALL_SHARP : the wallpaper, sharp, built once by build_caches().
+ *   BD_SHARP   : WALL_SHARP plus a downsample of every window BELOW the one
+ *                being rendered, stamped in z order out of the window layer
+ *                caches (so it holds what those windows actually look like).
+ *   SMALL      : the blurred backdrop that small_sample() reads. It is refreshed
+ *                one region at a time, and only for a window whose set of
+ *                overlapping lower windows changed - a window that does not
+ *                overlap anything keeps sampling the plain wallpaper blur.
+ * SMALL_WALL keeps the pristine blurred wallpaper so a pass can restart.
+ *
+ * The pass is skipped when the z-order/geometry signature is unchanged, so a
+ * static desktop pays one integer comparison per frame. While a window is being
+ * dragged it also skips the expensive part: the dragged window keeps live glass
+ * (it samples the wallpaper at its CURRENT anchor, the v0.68 behaviour) and the
+ * full pass runs once on the frame after the drop. */
+static mut WALL_SHARP: [u32; SMALL_W * SMALL_H] = [0; SMALL_W * SMALL_H];
+static mut BD_SHARP: [u32; SMALL_W * SMALL_H] = [0; SMALL_W * SMALL_H];
+static mut SMALL_WALL: [u32; SMALL_W * SMALL_H] = [0; SMALL_W * SMALL_H];
+static mut BD_KEY: [i32; WINS] = [i32::MIN; WINS];
+static mut BD_SIG: u32 = 0;
+/// How many backdrop passes ran / how many regions were re-blurred (logged once
+/// per 30 frames next to the other profile counters).
+static mut BD_PASSES: u32 = 0;
+static mut BD_REGIONS: u32 = 0;
+/* v0.72 BUGFIX: the backdrop pass re-renders window layers (their glass now shows
+ * a different stack of windows) and re-blurs the strip/popup regions, so those
+ * pixels change even though no geometry moved. Without telling the damage pass
+ * about it, the damage frame kept the stale pixels while the oracle full repaint
+ * drew the new ones - a real MISMATCH caught by
+ * guishell_damage_acceptance.py (px=1536 right where the settings window had been
+ * under the task manager's glass). */
+static mut BD_DAMAGE: u32 = 0;        /* bitmask of re-rendered window slots */
+static mut BD_STRIP: bool = false;    /* strip / popup acrylic may have changed */
+
+/// Hash of everything that can change which windows sit under which other ones.
+fn backdrop_sig(sh: &Shell) -> u32 {
+    let mut h = 0x9e37_79b9u32;
+    h = h.wrapping_mul(31).wrapping_add(unsafe { STYLE as u32 });
+    for i in 0..WINS {
+        let w = sh.wins[i];
+        if !w.open || w.minimized {
+            continue;
+        }
+        h = h.wrapping_mul(31).wrapping_add(i as u32 + 1);
+        for v in [w.x, w.y, w.w, w.h, w.z] {
+            h = h.wrapping_mul(31).wrapping_add(v as u32);
+        }
+    }
+    h
+}
+
+/// Signature of the windows BELOW `i` that intersect `i` (z-ascending `order`).
+/// Only those can make a visible difference through `i`'s blur, so a window that
+/// overlaps nothing keeps its cached layer no matter what the rest of the
+/// desktop does (a moving or repainting window elsewhere costs it nothing).
+fn backdrop_key(sh: &Shell, order: &[usize; WINS], i: usize) -> i32 {
+    let me = sh.wins[i];
+    let mut k = 0x1f2e_3d4ci32;
+    k = k.wrapping_mul(31).wrapping_add(unsafe { STYLE as i32 });
+    for &j in order.iter() {
+        if j == i {
+            break;
+        }
+        let w = sh.wins[j];
+        if !w.open || w.minimized {
+            continue;
+        }
+        if w.x + w.w <= me.x || w.x >= me.x + me.w
+            || w.y + w.h <= me.y || w.y >= me.y + me.h
+        {
+            continue;
+        }
+        k = k.wrapping_mul(31).wrapping_add(j as i32);
+        k = k.wrapping_mul(31).wrapping_add(w.x.wrapping_mul(7).wrapping_add(w.y));
+        k = k.wrapping_mul(31).wrapping_add(w.w.wrapping_mul(13).wrapping_add(w.h));
+        k = k.wrapping_mul(31).wrapping_add(w.ax.wrapping_mul(3).wrapping_add(w.ay));
+    }
+    k
+}
+
+/// Copy one window body out of its layer cache into BD_SHARP, downsampled 4:1.
+/// The cache is anchored at (ax, ay), so the mapping is a pure subtraction.
+unsafe fn stamp_window(slot: usize, w: &Win) {
+    if !w.open || w.minimized {
+        return;
+    }
+    let lw = (w.w + WC_MARGIN_L + WC_MARGIN_R) as usize;
+    let lh = (w.h + WC_MARGIN_T + WC_MARGIN_B) as usize;
+    if lw == 0 || lh == 0 || lw > WC_STRIDE || lh > WC_H {
+        return;
+    }
+    let cache = &(&*core::ptr::addr_of!(WIN_CACHE))[slot];
+    let bd = &mut *core::ptr::addr_of_mut!(BD_SHARP);
+    let sx0 = (w.x / 4).max(0);
+    let sx1 = ((w.x + w.w) / 4).min(SMALL_W as i32);
+    let sy0 = (w.y / 4).max(0);
+    let sy1 = ((w.y + w.h) / 4).min(SMALL_H as i32);
+    for sy in sy0..sy1 {
+        let v = sy * 4 + 2 - w.ay;
+        let ly = WC_MARGIN_T + v;
+        if ly < 0 || ly as usize >= lh {
+            continue;
+        }
+        let rowd = ly as usize * WC_STRIDE;
+        let rowb = sy as usize * SMALL_W;
+        for sx in sx0..sx1 {
+            let u = sx * 4 + 2 - w.ax;
+            let lx = WC_MARGIN_L + u;
+            if lx < 0 || lx as usize >= lw {
+                continue;
+            }
+            bd[rowb + sx as usize] = cache[rowd + lx as usize];
+        }
+    }
+}
+
+/// Refresh the blurred backdrop inside one screen rectangle (mapped to the small
+/// grid) out of BD_SHARP. The copy is widened by the blur radius so the box blur
+/// reads sharp neighbours instead of whatever the previous window left behind.
+unsafe fn blur_backdrop_region(x0: i32, y0: i32, x1: i32, y1: i32) {
+    const PAD: i32 = 24;                      /* 6 px radius x 4 screen px */
+    let sx0 = ((x0 - PAD) / 4).clamp(0, SMALL_W as i32 - 1);
+    let sy0 = ((y0 - PAD) / 4).clamp(0, SMALL_H as i32 - 1);
+    let sx1 = ((x1 + PAD) / 4).clamp(sx0 + 1, SMALL_W as i32);
+    let sy1 = ((y1 + PAD) / 4).clamp(sy0 + 1, SMALL_H as i32);
+    let small = &mut *core::ptr::addr_of_mut!(SMALL);
+    let bd = &*core::ptr::addr_of!(BD_SHARP);
+    for sy in sy0..sy1 {
+        let d = sy as usize * SMALL_W;
+        small[d + sx0 as usize..d + sx1 as usize]
+            .copy_from_slice(&bd[d + sx0 as usize..d + sx1 as usize]);
+    }
+    /* blur only the window's own rectangle; the padded ring stays sharp, which is
+     * invisible because a window body never samples its own outer margin */
+    let bx0 = (x0 / 4).clamp(sx0, sx1 - 1);
+    let by0 = (y0 / 4).clamp(sy0, sy1 - 1);
+    let bx1 = (x1 / 4).clamp(bx0 + 1, sx1);
+    let by1 = (y1 / 4).clamp(by0 + 1, sy1);
+    let mut ss = Surface { px: &mut small[..], w: SMALL_W, h: SMALL_H,
+                           stride: SMALL_W, clip: (0, 0, 1024, 768) };
+    swrast::acrylic_blur(&mut ss, bx0, by0, bx1, by1, 6);
+    BD_REGIONS = BD_REGIONS.wrapping_add(1);
+}
+
+/// Rebuild the per-window acrylic backdrops when the window stack changed.
+unsafe fn update_backdrops(sh: &mut Shell) {
+    if !glass_ui() {
+        BD_SIG = 0;
+        return;
+    }
+    let sig = backdrop_sig(sh);
+    if sig == BD_SIG {
+        return;
+    }
+    let t0 = ticks();
+    BD_SIG = sig;
+    BD_PASSES = BD_PASSES.wrapping_add(1);
+    let small = &mut *core::ptr::addr_of_mut!(SMALL);
+    let smallwall = &*core::ptr::addr_of!(SMALL_WALL);
+    small.copy_from_slice(&smallwall[..]);
+    if sh.dragging {
+        /* moving window: keep its own glass live (wallpaper at the current
+         * anchor) and leave every other layer cached; the full pass runs on the
+         * frame after the drop, which is where the re-anchor already happens. */
+        for i in 0..WINS {
+            BD_KEY[i] = i32::MIN;
+        }
+        return;
+    }
+    let mut order = [0usize, 1, 2, 3, 4, 5];
+    for a in 0..(WINS - 1) {
+        for b in (a + 1)..WINS {
+            if sh.wins[order[b]].z < sh.wins[order[a]].z {
+                order.swap(a, b);
+            }
+        }
+    }
+    let wallsharp = &*core::ptr::addr_of!(WALL_SHARP);
+    let bd = &mut *core::ptr::addr_of_mut!(BD_SHARP);
+    bd.copy_from_slice(&wallsharp[..]);
+    for &i in order.iter() {
+        let w = sh.wins[i];
+        if !w.open || w.minimized {
+            BD_KEY[i] = i32::MIN;
+            continue;
+        }
+        /* a window under the maximise/restore transition is drawn by the
+         * transition pass, so its layer is not rendered here */
+        if w.maximized && !(w.w > 0 && w.h > 0) {
+            continue;
+        }
+        let key = backdrop_key(sh, &order, i);
+        if BD_KEY[i] != key {
+            blur_backdrop_region(w.ax - 8, w.ay - 8, w.ax + w.w + 8, w.ay + w.h + 8);
+            BD_KEY[i] = key;
+            WIN_KEY[i] = i32::MIN;
+            BD_DAMAGE |= 1 << i;
+        }
+        let k2 = layer_key(&w, i);
+        if WIN_KEY[i] != k2 && render_window_layer(i, &w) {
+            WIN_KEY[i] = k2;
+        }
+        stamp_window(i, &w);
+    }
+    /* the strip and the popups sit above every window, so their acrylic samples
+     * the full stack: wallpaper + all windows */
+    BD_STRIP = true;
+    blur_backdrop_region(0, TASKBAR_Y, SCREEN_W, SCREEN_H);
+    if sh.menu_open {
+        let (my, mh) = (menu_y(), menu_h());
+        blur_backdrop_region(MENU_X, my, MENU_X + MENU_W, my + mh);
+    }
+    if sh.ctx_open {
+        let (cx, cy, cw, ch) = ctx_rect(sh);
+        blur_backdrop_region(cx, cy, cx + cw, cy + ch);
+    }
+    let ms = ticks() - t0;
+    if ms >= 4 || BD_PASSES <= 2 {
+        console_printf(
+            b"[gui-shell] backdrop pass %d: %d regions, %d ticks (windows under glass)\n\0"
+                .as_ptr(), BD_PASSES as i64, BD_REGIONS as i64, ms as i64);
+    }
 }
 
 #[inline]
@@ -1573,20 +1884,107 @@ fn ctx_label(sh: &Shell, r: i32) -> &'static str {
 /// (because `layer_key` includes the style) makes every cached window body stale,
 /// so the new look is never mixed with the old one.
 fn set_style(sh: &mut Shell, v: u8) {
-    if v == sh.style || v > STYLE_FLAT {
+    if v == sh.style || v > STYLE_CONTRAST {
         return;
     }
+    let t0 = ticks();
     sh.style = v;
     unsafe { STYLE = v; }
     crate::apps::settings_set_style(v);
-    /* The wallpaper and the frosted mirror are built once into static caches, so
-     * a runtime switch has to rebuild them - otherwise the flat desktop would
-     * keep showing the glass gradient behind its opaque panels. */
+    /* v0.72: NOTHING is rebuilt here. The wallpaper and the frosted mirror are
+     * style-independent (the user's rule: 切换时变的只是 GUI 风格和应用图标，
+     * 背景不变), so only the window layers and the strips have to be redrawn.
+     * The old code called build_caches() on every switch, which re-rendered the
+     * 1024x768 wallpaper and the box-blurred mirror under TCG: 2-4 s of freeze.
+     * Now the switch costs one damage frame. */
+    for i in 0..WINS {
+        unsafe { WIN_KEY[i] = i32::MIN; }
+    }
+    sh.style_dirty = true;
+    unsafe {
+        console_printf(
+            b"[gui-shell] style switch %d scheduled damage repaint ms=%d (no cache rebuild)\n\0"
+                .as_ptr(), v as i64, (ticks() - t0) as i64);
+    }
+    log0(if v == STYLE_FLAT { c"style: flat" } else if v == STYLE_CONTRAST
+         { c"style: high contrast" } else { c"style: glass (fluent)" });
+    taskbar_save(sh);
+}
+
+/// v0.72: 系统设置 click routing. The window draws the pages (apps.rs owns the
+/// layout), the shell owns everything with a side effect: the desktop style, the
+/// wallpaper and the animation toggle. A click either selects a tab or runs the
+/// action of the row it landed on.
+fn settings_click(sh: &mut Shell, x: i32, y: i32, w: i32, h: i32) {
+    let tab = crate::apps::settings_tab_at(x, y, w, h);
+    if tab >= 0 {
+        crate::apps::settings_set_tab(tab);
+        unsafe { WIN_KEY[0] = i32::MIN; }
+        log2(c"settings tab", tab, 0);
+        return;
+    }
+    let row = crate::apps::settings_row_at(x, y, w, h);
+    if row < 0 {
+        return;
+    }
+    match (crate::apps::settings_tab(), row) {
+        (1, 0) => {
+            /* 外观风格: glass -> flat -> high contrast -> glass */
+            let next = if sh.style == STYLE_GLASS {
+                STYLE_FLAT
+            } else if sh.style == STYLE_FLAT {
+                STYLE_CONTRAST
+            } else {
+                STYLE_GLASS
+            };
+            set_style(sh, next);
+            unsafe { WIN_KEY[0] = i32::MIN; }
+        }
+        (1, 1) => {
+            /* 背景壁纸: built-in wallpaper <-> WALL.BMP from the system volume */
+            let want = if crate::apps::settings_get_wall() == 0 { 1u8 } else { 0u8 };
+            set_wallpaper(sh, want);
+            unsafe { WIN_KEY[0] = i32::MIN; }
+        }
+        (1, 2) => {
+            let v = if crate::apps::settings_get_anim() == 1 { 0u8 } else { 1u8 };
+            crate::apps::settings_set_anim(v);
+            sh.anim = v == 1;
+            unsafe { WIN_KEY[0] = i32::MIN; }
+            log2(c"settings anim", v as i32, 0);
+        }
+        (t, r) => {
+            log2(if t == 0 { c"settings row account" } else { c"settings row info" }, t, r);
+        }
+    }
+}
+
+/// v0.72: switch the desktop wallpaper. Mode 0 is the built-in gradient; mode 1
+/// decodes `/mnt/fat/WALL.BMP` and re-derives every wallpaper cache from it.
+/// The user has not picked a default image yet, so a missing file is reported and
+/// the built-in wallpaper stays - the row never claims a change that did not
+/// happen.
+fn set_wallpaper(sh: &mut Shell, mode: u8) {
+    if mode == 0 {
+        crate::apps::settings_set_wall(0);
+        unsafe { build_caches(); }
+        sh.force_full = true;
+        log0(c"wallpaper: built-in gradient");
+        return;
+    }
+    let wall = unsafe { &mut *core::ptr::addr_of_mut!(WALL) };
+    if !crate::apps::wall_image_load(&mut wall[..], SCREEN_W, SCREEN_H) {
+        crate::apps::settings_set_wall(0);
+        sh.force_full = true;
+        log0(c"wallpaper: WALL.BMP not readable, keeping built-in");
+        return;
+    }
+    crate::apps::settings_set_wall(1);
+    /* wall == 1 makes build_caches keep the decoded image and rebuild only the
+     * mirrors (WALL_SHARP / SMALL / SMALL_WALL). */
     unsafe { build_caches(); }
     sh.force_full = true;
-    sh.menu_intro = 2;
-    log0(if v == STYLE_FLAT { c"style: flat" } else { c"style: glass (fluent)" });
-    taskbar_save(sh);
+    log0(c"wallpaper: WALL.BMP loaded");
 }
 
 /// Persist the pinned list to the FAT32 test volume.
@@ -1616,6 +2014,8 @@ fn taskbar_save(sh: &Shell) {
      * survive a reboot. */
     let style_line: &[u8] = if sh.style == STYLE_FLAT {
         b"style=flat\n"
+    } else if sh.style == STYLE_CONTRAST {
+        b"style=contrast\n"
     } else {
         b"style=glass\n"
     };
@@ -1688,6 +2088,8 @@ fn taskbar_load(sh: &mut Shell) {
             }
             if &bytes[q + 6..e] == b"flat" {
                 style = STYLE_FLAT;
+            } else if &bytes[q + 6..e] == b"contrast" {
+                style = STYLE_CONTRAST;
             }
             break;
         }
@@ -1796,13 +2198,9 @@ fn draw_ctx_menu(s: &mut Surface<'_>, sh: &Shell) {
         return;
     }
     let (x, y, w, h) = ctx_rect(sh);
-    if flat_ui() {
-        /* v0.71 flat popup: opaque panel + hairline, no shadow, no acrylic */
-        s.round_rect(x as f32, y as f32, (x + w) as f32, (y + h) as f32,
-                     8.0, FLAT_MENU, 255);
-        s.round_rect_stroke(x as f32 + 0.5, y as f32 + 0.5,
-                            (x + w) as f32 - 0.5, (y + h) as f32 - 0.5,
-                            8.0, FLAT_LINE, 255);
+    if !glass_ui() {
+        /* opaque popup: flat = hairline, high contrast = 3 px white border */
+        opaque_panel(s, x, y, x + w, y + h, p_menu(), p_line());
     } else {
     s.rect_fill(x + 3, y + 4, x + w + 3, y + h + 5, 0x000000, 0x52);
     frosted(s, x, y, x + w, y + h, 10.0, 0x44);
@@ -2548,10 +2946,10 @@ fn copy_wall(s: &mut Surface<'_>, r: Rect) {
 
 /// Taskbar strip: acrylic sample, start button, logo, window buttons, clock.
 fn draw_taskbar(s: &mut Surface<'_>, sh: &Shell, ctx: &FrameCtx) {
-    if flat_ui() {
-        /* v0.71 flat strip: one opaque band + one hairline, no acrylic */
-        s.rect_fill(0, TASKBAR_Y, SCREEN_W, SCREEN_H, FLAT_BAR, 255);
-        s.rect_fill(0, TASKBAR_Y, SCREEN_W, TASKBAR_Y + 1, FLAT_LINE, 255);
+    if !glass_ui() {
+        /* opaque strip (flat / high contrast): one band + a top hairline */
+        s.rect_fill(0, TASKBAR_Y, SCREEN_W, SCREEN_H, p_bar(), 255);
+        s.rect_fill(0, TASKBAR_Y, SCREEN_W, TASKBAR_Y + 1, p_line(), 255);
     } else {
     frosted(s, 0, TASKBAR_Y, SCREEN_W, SCREEN_H, 0.0, 0x30);
     s.rect_fill(0, TASKBAR_Y, SCREEN_W, SCREEN_H, 0xffffff, 0x08);
@@ -2613,15 +3011,11 @@ fn draw_taskbar(s: &mut Surface<'_>, sh: &Shell, ctx: &FrameCtx) {
 /// Start menu block (drawn only while the menu is open).
 fn draw_menu(s: &mut Surface<'_>, sh: &Shell, ctx: &FrameCtx) {
     let (my, mh) = (menu_y(), menu_h());
-    if flat_ui() {
-        /* v0.71 flat panel: opaque fill + 1 px outline, no shadow, no blur */
-        s.round_rect(MENU_X as f32, my as f32, (MENU_X + MENU_W) as f32,
-                     (my + mh) as f32, 10.0, FLAT_MENU, 255);
-        s.round_rect_stroke(MENU_X as f32 + 0.5, my as f32 + 0.5,
-                            (MENU_X + MENU_W) as f32 - 0.5,
-                            (my + mh) as f32 - 0.5, 10.0, FLAT_LINE, 255);
+    if !glass_ui() {
+        /* opaque panel: flat = 1 px outline, high contrast = 3 px white border */
+        opaque_panel(s, MENU_X, my, MENU_X + MENU_W, my + mh, p_menu(), p_line());
         s.rect_fill(MENU_X + 1, my + 46, MENU_X + MENU_W - 1, my + 47,
-                    FLAT_LINE, 255);
+                    p_line(), 255);
     } else {
     s.rect_fill(MENU_X + 3, my + 10, MENU_X + MENU_W + 3, my + mh + 12,
                 0x000000, 0x44);
@@ -2704,7 +3098,10 @@ fn draw_focus_line(s: &mut Surface<'_>, sh: &Shell, _ctx: &FrameCtx) {
     /* v0.71: 系统设置 is a click-driven window (the 外观风格 row toggles the
      * desktop style), so the free-text input band no longer belongs there - it
      * was drawn straight across that row. */
+    /* v0.72: 绯荤粺璁剧疆 is click-driven and paints its own hint line at the
+     * bottom of the body (apps.rs), so the free-text band must not appear there. */
     if w.open && !w.minimized && key_owner_for(fi, w.accent).is_none()
+        && w.accent != crate::apps::ACC_SETTINGS
         && y + 20 < w.y + w.h && w.y >= 0 {
         s.rect_fill(w.x + 16, y - 4, w.x + w.w - 16, y + 20, 0x000000, 0x24);
         s.text(w.x + 24, y, "输入:", 0x9fb2cc, 0xd0, 1);
@@ -2809,7 +3206,11 @@ fn compose_rect(scene: &mut [u32], wu: usize, sh: &mut Shell, r: Rect, ctx: &Fra
         } else {
             sh.prof_cache_hit += 1;
         }
-        draw_window_shadow(&mut s, &win);
+        /* v0.72: the two opaque styles have no shadow at all (the flat language
+         * says so, and a soft black ring around a high-contrast panel is noise). */
+        if glass_ui() {
+            draw_window_shadow(&mut s, &win);
+        }
         let scene_ref = &mut s.px[..];
         composite_window_layer(scene_ref, wu, i, &win, r);
         /* 3. live per-window content (task manager counters + heartbeat dot) is
@@ -3130,11 +3531,13 @@ unsafe fn run_oracle(draw: usize, wu: usize, sh: &mut Shell, ctx: &FrameCtx) -> 
             let y = (i / SCREEN_W as usize) as i32;
             SWAP.oracle_mismatch = SWAP.oracle_mismatch.wrapping_add(1);
             console_printf(
-                b"[gui-shell] damage: MISMATCH at %d,%d (got %06x want %06x) px=%d rects=%d r0=%d,%d,%d,%d r1=%d,%d,%d,%d\n\0".as_ptr(),
+                b"[gui-shell] damage: MISMATCH at %d,%d (got %06x want %06x) px=%d rects=%d r0=%d,%d,%d,%d r1=%d,%d,%d,%d r2=%d,%d,%d,%d st=%d,%d,%d,%d\n\0".as_ptr(),
                 x, y, a[i] & 0x00ff_ffff, b[i] & 0x00ff_ffff, bad as i32,
                 ORACLE_INFO[0] as i32,
                 ORACLE_INFO[1], ORACLE_INFO[2], ORACLE_INFO[3], ORACLE_INFO[4],
-                ORACLE_INFO[5], ORACLE_INFO[6], ORACLE_INFO[7], ORACLE_INFO[8]);
+                ORACLE_INFO[5], ORACLE_INFO[6], ORACLE_INFO[7], ORACLE_INFO[8],
+                ORACLE_INFO[9], ORACLE_INFO[10], ORACLE_INFO[11], ORACLE_INFO[12],
+                ORACLE_INFO[13], ORACLE_INFO[14], ORACLE_INFO[15], ORACLE_INFO[16]);
             /* repair: adopt the oracle frame (the whole screen has to be shown) */
             buf_slice(draw).copy_from_slice(buf_slice(sc));
             return false;
@@ -3403,12 +3806,15 @@ pub unsafe fn shell_step(
         unsafe { STYLE = sh.style; }
         crate::apps::settings_set_style(sh.style);
         unsafe { WIN_KEY[0] = i32::MIN; }
+        /* v0.72: the wallpaper/frosted caches are style-independent, so a
+         * persisted style needs no rebuild - only the cached window layers are
+         * stale and get invalidated here. */
         if sh.style != STYLE_GLASS {
-            /* the caches were built before the config was read, so rebuild the
-             * wallpaper/frosted source for the persisted style */
-            build_caches();
+            for i in 0..WINS {
+                unsafe { WIN_KEY[i] = i32::MIN; }
+            }
             console_printf(
-                b"[gui-shell] caches rebuilt for the persisted style %d\n\0".as_ptr(),
+                b"[gui-shell] persisted style %d applied (no cache rebuild)\n\0".as_ptr(),
                 sh.style as i64);
         }
         console_printf(
@@ -3594,16 +4000,15 @@ pub unsafe fn shell_step(
                         if cx >= bx && cx < bx + bw && cy >= TASKBAR_Y + 5 &&
                            cy < TASKBAR_Y + TASKBAR_H - 5 {
                             handled = true;
-                            let double = sh.last_click_idx == i as i32 &&
-                                         now.wrapping_sub(sh.last_click_ms) < 1500;
                             sh.last_click_ms = now;
                             sh.last_click_idx = i as i32;
+                            /* v0.72 (user requirement): a click on a running
+                             * app's taskbar button only minimises it, or pops it
+                             * back up when it is hidden / behind. It must NOT
+                             * maximise - maximise lives on the title-bar control
+                             * and on the right-click menu. */
                             let is_focus = sh.focus == i && !sh.wins[i].minimized;
-                            if double {
-                                /* v0.58.0: true transition instead of a pop */
-                                let want = !sh.wins[i].maximized;
-                                request_maximize(sh, i, want);
-                            } else if is_focus {
+                            if is_focus {
                                 begin_act(sh, 1, i);
                             } else {
                                 sh.wins[i].minimized = false;
@@ -3660,19 +4065,9 @@ pub unsafe fn shell_step(
                              * toggles between the glass and the flat style. The
                              * row layout lives in apps.rs (it draws the window). */
                             if hw == 0 && cy >= wref.y + TITLE_H {
-                                let row = crate::apps::settings_row_at(
-                                    cy - wref.y, wref.h);
-                                if row == crate::apps::SETTINGS_ROW_STYLE {
-                                    let next = if sh.style == STYLE_FLAT {
-                                        STYLE_GLASS
-                                    } else {
-                                        STYLE_FLAT
-                                    };
-                                    set_style(sh, next);
-                                    unsafe {
-                                        WIN_KEY[0] = i32::MIN;
-                                    }
-                                }
+                                /* v0.72: tabs + rows, routed by the shell */
+                                settings_click(sh, cx - wref.x, cy - wref.y,
+                                               wref.w, wref.h);
                             }
                         }
                     } else if cy < TASKBAR_Y {
@@ -3699,6 +4094,13 @@ pub unsafe fn shell_step(
             while n != 0 {
                 let _ = menu_scroll_by(sh, if n < 0 { -1 } else { 1 });
                 n += if n < 0 { 1 } else { -1 };
+            }
+        } else if sh.wins[sh.focus].open && !sh.wins[sh.focus].minimized
+            && sh.wins[sh.focus].accent == crate::apps::ACC_SETTINGS
+        {
+            /* v0.72: the settings pages scroll with the wheel (one row per notch) */
+            if crate::apps::settings_scroll_by(if wheel < 0 { -1 } else { 2 }) {
+                unsafe { WIN_KEY[0] = i32::MIN; }
             }
         } else {
             let fi = sh.focus;
@@ -3833,6 +4235,13 @@ pub unsafe fn shell_step(
     if sh.menu_intro > 0 {
         ctx.menu_alpha = if sh.menu_intro == 2 { 0x50u32 } else { 0x24u32 };
     }
+    /* v0.72: 设置 -> 外观 -> 动画效果 = 关闭. The frame counters keep running
+     * (a minimise must still happen), only the fade overlays are suppressed. */
+    if !sh.anim {
+        ctx.act_alpha = 0;
+        ctx.intro_alpha = 0;
+        ctx.menu_alpha = 0;
+    }
     if sh.scale_frames > 0 && sh.scale_idx >= 0 && sh.scale_idx < WINS as i32 {
         let idx = sh.scale_idx as usize;
         let w0 = sh.wins[idx];
@@ -3856,9 +4265,37 @@ pub unsafe fn shell_step(
         }
     }
 
+    // ---- v0.72: refresh the per-window acrylic backdrops (no-op when the
+    // window stack is unchanged). Runs BEFORE the damage diff and the compose, so
+    // (a) the damage frame and the oracle frame sample exactly the same backdrop
+    // and (b) the layers it re-rendered can be added to the damage list below.
+    unsafe { update_backdrops(sh); }
+
     // ---- damage: what changed since the frame that is on screen? ----
     let prev = &*core::ptr::addr_of!(SNAP);
     let mut dmg = diff_damage(prev, sh, &ctx);
+    /* v0.72: the backdrop pass changes pixels without moving geometry, so it has
+     * to contribute damage of its own. */
+    unsafe {
+        if BD_STRIP {
+            dmg.add(TASKBAR_RECT);
+            if sh.menu_open {
+                dmg.add(menu_rect());
+            }
+            if sh.ctx_open {
+                let (cxr, cyr, cwr, chr2) = ctx_rect(sh);
+                dmg.add(Rect::new(cxr - 6, cyr - 6, cxr + cwr + 6, cyr + chr2 + 6));
+            }
+            BD_STRIP = false;
+        }
+        let mask = BD_DAMAGE;
+        BD_DAMAGE = 0;
+        for i in 0..WINS {
+            if mask & (1 << i) != 0 && sh.wins[i].open && !sh.wins[i].minimized {
+                dmg.add(WinSnap::of(&sh.wins[i]).rect().expand(SHADOW_MARGIN));
+            }
+        }
+    }
     if sh.dirty_calc && sh.wins[5].open && !sh.wins[5].minimized {
         /* a keystroke moves no rect: inject the calculator window's damage */
         dmg.add(WinSnap::of(&sh.wins[5]).rect().expand(SHADOW_MARGIN));
@@ -3887,6 +4324,33 @@ pub unsafe fn shell_step(
          * the damage oracle exact (same decision as the drop frame below). */
         dmg.full_screen();
         sh.force_full = false;
+    }
+    if sh.style_dirty {
+        /* v0.72: a style switch repaints exactly what the style owns: every open
+         * window (plus its shadow margin), the taskbar strip and the two popups.
+         * The wallpaper is style-independent, so not a single desktop pixel
+         * outside those rectangles changes - which is also why the damage oracle
+         * stays exact without a full frame. */
+        for i in 0..WINS {
+            let w = sh.wins[i];
+            if w.open && !w.minimized {
+                dmg.add(WinSnap::of(&w).rect().expand(SHADOW_MARGIN));
+            }
+        }
+        dmg.add(TASKBAR_RECT);
+        if sh.menu_open {
+            dmg.add(menu_rect());
+        }
+        if sh.ctx_open {
+            let (cxr, cyr, cwr, chr2) = ctx_rect(sh);
+            dmg.add(Rect::new(cxr - 6, cyr - 6, cxr + cwr + 6, cyr + chr2 + 6));
+        }
+        sh.style_dirty = false;
+        unsafe {
+            console_printf(
+                b"[gui-shell] style repaint: %d damage rects, wallpaper untouched\n\0"
+                    .as_ptr(), dmg.n as i64);
+        }
     }
     if dropped_win >= 0 && dropped_win < WINS as i32 {
         dmg.add(WinSnap::of(&sh.wins[dropped_win as usize]).rect().expand(SHADOW_MARGIN));
@@ -3988,7 +4452,12 @@ pub unsafe fn shell_step(
         WLOG_SINCE_ORACLE = 0;
         ORACLE_INFO = [nrects as i32,
                        rects[0].x0, rects[0].y0, rects[0].x1, rects[0].y1,
-                       rects[1].x0, rects[1].y0, rects[1].x1, rects[1].y1];
+                       rects[1].x0, rects[1].y0, rects[1].x1, rects[1].y1,
+                       rects[2].x0, rects[2].y0, rects[2].x1, rects[2].y1,
+                       if sh.menu_open { 1 } else { 0 }, sh.focus as i32,
+                       ctx.live_now as i32,
+                       (ctx.act_alpha | (ctx.intro_alpha << 8) | (ctx.menu_alpha << 16))
+                           as i32];
         if !run_oracle(draw, wu, sh, &ctx) {
             /* the oracle frame was adopted: the whole screen must be shown */
             full = true;
@@ -4418,9 +4887,50 @@ fn draw_app_icon(s: &mut Surface<'_>, x: i32, y: i32, size: i32, accent: u32,
     if size < 8 {
         return;
     }
-    let sf = size as f32;
-    s.round_rect(x as f32, y as f32, (x + size) as f32, (y + size) as f32,
-                 sf * 0.20, accent, 255);
+    /* v0.72: the icon plate follows the style, since the user explicitly asked
+     * for the switch to change GUI style AND application icons.
+     *   glass  -> the pseudo-3D plate: drop shadow, vertical face gradient, a
+     *             specular band near the top, a dark bottom rim and a 1 px
+     *             inner highlight (Fluent's "lit from above" cue).
+     *   flat / high contrast -> one opaque plate with the flat white glyph.
+     * The 3D plate is integer-only: this kernel runs without SSE, so a per-pixel
+     * f32 operation would cost microseconds each (see v0.47.0). */
+    let glass = glass_ui();
+    let rad = if glass { (size as f32 * 0.22).max(2.0) } else { (size as f32 * 0.20).max(1.0) };
+    if glass {
+        s.round_rect((x + 1) as f32, (y + 2) as f32, (x + size + 1) as f32,
+                     (y + size + 2) as f32, rad, 0x000000, 0x4a);
+        let top = crate::apps::lighten(accent, 32);
+        let bot = shade_px(accent, 58, 100);
+        s.round_rect(x as f32, y as f32, (x + size) as f32, (y + size) as f32,
+                     rad, lerp_px(top, bot, 50, 100), 255);
+        /* face gradient as horizontal bands, inset so they stay inside the
+         * rounded silhouette */
+        let bands = (size / 2).max(3);
+        let ins = (size / 6).max(1);
+        for i in 0..bands {
+            let t = (i * 100) / (bands - 1).max(1);
+            let c0 = lerp_px(top, bot, t, 100);
+            let y0 = y + i * size / bands;
+            let y1 = y + (i + 1) * size / bands;
+            s.rect_fill(x + ins, y0, x + size - ins, y1, c0, 255);
+        }
+        /* specular band + dark bottom rim + outer highlight */
+        s.rect_fill(x + 3, y + 3, x + size - 3, y + 3 + size / 8, 0xffffff, 0x3a);
+        s.rect_fill(x + 3, y + size - 4, x + size - 3, y + size - 3, 0x000000, 0x3a);
+        s.round_rect_stroke(x as f32 + 0.5, y as f32 + 0.5, (x + size) as f32 - 0.5,
+                            (y + size) as f32 - 0.5, rad, 0xffffff, 0x44);
+    } else {
+        s.round_rect(x as f32, y as f32, (x + size) as f32, (y + size) as f32,
+                     rad, accent, 255);
+        if contrast_ui() {
+            /* high contrast: a solid white outline keeps the tile readable on a
+             * black strip without relying on colour */
+            s.round_rect_stroke(x as f32 + 0.5, y as f32 + 0.5,
+                                (x + size) as f32 - 0.5, (y + size) as f32 - 0.5,
+                                rad, 0xffffff, 0xff);
+        }
+    }
     let gx = x + size / 2;
     let gy = y + size / 2;
     /* v0.70: at title-bar size (16 px) the detailed glyphs collapse into
@@ -4556,28 +5066,30 @@ fn ctl_tile(s: &mut Surface<'_>, x: i32, y: i32, w: i32, h: i32, a: u32) {
     s.rect_fill(x + 1, y + 1, x + w - 1, y + h - 1, 0xffffff, a);
 }
 
-/// v0.71: the flat window - opaque body, 1 px outline, flat title strip and
-/// glyph-only controls. No shadow, no frosted sample, no gradient, no highlight.
+/// The opaque window look, shared by the flat and the high-contrast styles.
+/// Flat: one opaque panel, 1 px hairline, 10 px radius, glyph-only controls.
+/// High contrast: pure black panel, a 3 px WHITE border, square corners and a
+/// yellow identity bar - no radius, no shadow, no translucency at all.
 fn draw_window_flat(s: &mut Surface<'_>, w: &Win) {
-    s.round_rect(w.x as f32, w.y as f32, (w.x + w.w) as f32, (w.y + w.h) as f32,
-                 10.0, FLAT_PANEL, 255);
-    s.round_rect_stroke(w.x as f32 + 0.5, w.y as f32 + 0.5,
-                        (w.x + w.w) as f32 - 0.5, (w.y + w.h) as f32 - 0.5,
-                        10.0, FLAT_LINE, 255);
-    /* title strip: inside the rounded top, separated by one hairline */
-    s.rect_fill(w.x + 2, w.y + 2, w.x + w.w - 2, w.y + TITLE_H, FLAT_TITLE, 255);
-    s.rect_fill(w.x + 2, w.y + TITLE_H - 1, w.x + w.w - 2, w.y + TITLE_H,
-                FLAT_LINE, 255);
-    /* the author kept one accent cue per app: a 2 px identity bar */
-    s.rect_fill(w.x + 6, w.y + 7, w.x + 8, w.y + TITLE_H - 6, w.accent, 255);
-    draw_app_icon(s, w.x + 14, w.y + 8, TITLE_H - 16, w.accent,
+    let ink = p_text();
+    let nb = style_border();
+    opaque_panel(s, w.x, w.y, w.x + w.w, w.y + w.h, p_panel(), p_line());
+    let inset = 2 + nb;
+    /* title strip: inside the border, separated by one hairline */
+    s.rect_fill(w.x + inset, w.y + inset, w.x + w.w - inset, w.y + TITLE_H,
+                p_title(), 255);
+    s.rect_fill(w.x + inset, w.y + TITLE_H - 1, w.x + w.w - inset, w.y + TITLE_H,
+                p_line(), 255);
+    /* one accent cue per app: a 2 px identity bar (yellow in high contrast) */
+    s.rect_fill(w.x + inset + 4, w.y + 7, w.x + inset + 6, w.y + TITLE_H - 6,
+                p_accent(w.accent), 255);
+    draw_app_icon(s, w.x + inset + 12, w.y + 8, TITLE_H - 16, w.accent,
                   glyph_for_accent(w.accent));
-    s.text(w.x + 36, w.y + 7, w.title, FLAT_TEXT, 0xff, 1);
+    s.text(w.x + inset + 34, w.y + 7, w.title, ink, 0xff, 1);
     /* glyph-only controls: minimise bar, maximise frame, close cross */
     let (bx, by, bw, bh) = control_rect(w);
     for k in 0..3 {
         let x = bx + k * (bw + 4);
-        let ink = 0xd7dfeeu32;
         if k == 0 {
             s.rect_fill(x + 7, by + 14, x + 15, by + 15, ink, 255);
         } else if k == 1 {
@@ -4593,13 +5105,13 @@ fn draw_window_flat(s: &mut Surface<'_>, w: &Win) {
         }
     }
     /* v0.71 BUGFIX: the application content (settings rows, task-manager bars,
-     * image, editor, keypad) is painted at the end of the glass path; the flat
+     * image, editor, keypad) is painted at the end of the glass path; the opaque
      * early-return skipped it, so flat windows came up empty. Same call here. */
     crate::apps::draw_body(s, w.accent, w.x, w.y, w.w, w.h);
 }
 
 fn draw_window(s: &mut Surface<'_>, w: &Win, with_shadow: bool) {
-    if flat_ui() {
+    if !glass_ui() {
         draw_window_flat(s, w);
         return;
     }

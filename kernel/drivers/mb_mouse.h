@@ -17,6 +17,21 @@ void mbos_mouse_poll(void);
  * mouse bytes here instead of leaving them to block the keyboard. */
 void mbos_mouse_feed_byte(uint8_t b);
 
+/* ---- USB HID boot-mouse injection ---------------------------------------
+ * kernel/drivers/usb_hid.c decodes a USB boot mouse report (buttons, signed
+ * dx, signed dy - Y already in screen direction) and calls this, so a machine
+ * whose only pointer is USB feeds exactly the same state the PS/2 decoder
+ * feeds: g_x/g_y, the button mask, the button-edge queue the Wayland pointer
+ * replays, and the click queue the GUI consumes. `wheel` is in notches,
+ * positive = scroll up/away from the user (same sign as the IntelliMouse
+ * nibble), and lands in the same accumulator as mbos_mouse_take_wheel().
+ * The first report also marks the pointer as present, so the GUI runs with a
+ * cursor on a USB-only machine. */
+int mbos_mouse_inject_report(int dx, int dy, int buttons, int wheel);
+
+/* 1 once a USB HID pointer has reported at least once (diagnostics). */
+int mbos_mouse_hid_seen(void);
+
 /* Current cursor position in pixels and button mask (bit0 left, bit1 right,
  * bit2 middle). */
 int mbos_mouse_x(void);

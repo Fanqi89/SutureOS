@@ -62,9 +62,11 @@ MENU_ITEM_H = 44
 MENU_X_CLICK = 90
 
 # apps.rs anchors
-ROW_TOP = TITLE_H + 20                    # first setting row, relative to win y
-ROW_H = 52
-ROW_GAP = 10
+# v0.72 settings app: tab strip at TITLE_H+10 (26 px), rows from TITLE_H+50,
+# 40 px tall with a 46 px pitch (see apps.rs SETTINGS_ROW_*).
+ROW_TOP = TITLE_H + 50                    # first setting row, relative to win y
+ROW_H = 40
+ROW_GAP = 6
 TM_BAR1_Y = TITLE_H + 42
 TM_UPTIME_Y = TITLE_H + 138
 TM_CPU_Y = TITLE_H + 164
@@ -346,7 +348,9 @@ def main():
 
         if ok_base:
             bpx = base.load()
-            # 系统设置: three rounded rows, each a lighter band than the body
+            # 系统设置: three rows, each an opaque dark card on the bright frosted
+            # body (v0.72: 0x0b1220 at ~91% - a 24% tint was unreadable), with a
+            # blue accent pill, a label on the left and a value on the right.
             row_means = []
             label_px = []
             value_px = []
@@ -356,17 +360,17 @@ def main():
                 ry = WIN0[1] + ROW_TOP + i * (ROW_H + ROW_GAP)
                 row_means.append(mean_brightness(bpx, x0 + 40, ry + 4,
                                                  x0 + 380, ry + ROW_H - 4))
-                label_px.append(count_bright(bpx, x0 + 30, ry + 16,
-                                             x0 + 200, ry + 36, 560))
-                value_px.append(count_bright(bpx, x0 + 210, ry + 16,
-                                             x0 + 388, ry + 36, 540))
+                label_px.append(count_bright(bpx, x0 + 30, ry + 10,
+                                             x0 + 200, ry + 32, 560))
+                value_px.append(count_bright(bpx, x0 + 210, ry + 10,
+                                             x0 + 388, ry + 32, 540))
                 p = bpx[x0 + 14, ry + ROW_H // 2]
                 pill_blue.append(p[2] - p[0])
             gap_mean = mean_brightness(bpx, x0 + 40,
-                                       WIN0[1] + ROW_TOP + ROW_H + 2,
-                                       x0 + 380, WIN0[1] + ROW_TOP + ROW_H + 8)
-            check('settings: three setting rows painted',
-                  all(m > gap_mean + 4 for m in row_means),
+                                       WIN0[1] + ROW_TOP + ROW_H + 1,
+                                       x0 + 380, WIN0[1] + ROW_TOP + ROW_H + ROW_GAP - 1)
+            check('settings: three setting rows painted as cards distinct from the body',
+                  all(abs(m - gap_mean) > 6 for m in row_means),
                   'row means %s vs gap %.1f' % ([round(m, 1) for m in row_means],
                                                 gap_mean))
             check('settings: every row carries its label text',
