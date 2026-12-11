@@ -3,6 +3,7 @@
 #include <stitch/console.h>
 #include "task.h"
 #include "el0_validate.h"
+#include "dev_io.h"   /* /dev/fb0 mmap (W3) */
 #include "mmu.h"
 #include "loader.h"
 #include "../ipc/memfd.h"
@@ -114,6 +115,10 @@ uint64_t sys_mmap(uint64_t addr, uint64_t len, uint64_t prot,
 
     /* fd-backed shared mapping (memfd) */
     if (!(flags & MAP_ANONYMOUS)) {
+        /* A device fd maps its own physical range (framebuffer), not a memfd. */
+        if (dev_io_is_fd((int)fd)) {
+            return (uint64_t)dev_io_mmap((int)fd, addr, len, prot, flags, offset);
+        }
         if (!(flags & MAP_SHARED_)) return (uint64_t)-1;
         if (memfd_is_fd((int)fd) && (offset & 0xFFFull) == 0 && len > 0) {
             const uint64_t nlen = (len + 4095) & ~4095ull;

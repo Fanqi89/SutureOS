@@ -6,6 +6,7 @@
 #include <stitch/string.h>
 #include "creds.h"
 #include "el0_validate.h"
+#include "dev_io.h"   /* /dev/fb0, /dev/input/event0 (W3) */
 #include "heap.h"
 #include "pipe.h"
 #include "rtc.h"
@@ -393,6 +394,10 @@ static uint64_t sys2_ioctl(uint64_t fd, uint64_t request, uint64_t arg,
                            uint64_t a4, uint64_t a5, uint64_t a6)
 {
     (void)a4; (void)a5; (void)a6;
+    if (dev_io_is_fd((int)fd)) {
+        const int r = dev_io_ioctl((int)fd, request, arg);
+        return r == 0 ? ok(0) : err(-r);
+    }
     if ((int64_t)fd < 0) return err(EBADF_);
     if (fd < 3) {
         size_t need = 0;

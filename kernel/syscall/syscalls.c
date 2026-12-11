@@ -8,6 +8,7 @@
 #include "pipe.h"        /* pipe fds are not VFS fds (kernel/ipc) */
 #include "process.h"     /* PROC_SLOT_BASE: a ring-3 process gets a private fd row */
 #include "el0_validate.h"
+#include "dev_io.h"   /* /dev/fb0, /dev/input/event0 (W3) */
 #include "syscall.h"
 #include "../ipc/unix_socket.h"
 #include "../ipc/scm_fd.h"
@@ -359,6 +360,10 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t len,
                                                   (uint32_t)len);
         }
     }
+    if (dev_io_is_fd((int)fd)) {
+        EL0_CHECK(buf, len);
+        return (uint64_t)(int64_t)dev_io_read((int)fd, (void *)(uintptr_t)buf, len);
+    }
     if (fd >= MAX_FDS) return (uint64_t)-1;
     if (tid < 0 || tid >= SCHED_MAX_TASKS) return (uint64_t)(int64_t)(-9);
     /* A socket descriptor behaves like read(2) on a connected socket. */
@@ -396,6 +401,10 @@ uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t len,
             return (uint64_t)(int64_t)pipe_write_fd(pfd, (const void *)(uintptr_t)buf,
                                                    (uint32_t)len);
         }
+    }
+    if (dev_io_is_fd((int)fd)) {
+        EL0_CHECK(buf, len);
+        return (uint64_t)(int64_t)dev_io_write((int)fd, (const void *)(uintptr_t)buf, len);
     }
     if (fd >= MAX_FDS) return (uint64_t)-1;
     /* fd 1/2 are the console whenever they are not a real opened file (or a
@@ -443,7 +452,12 @@ uint64_t sys_open(uint64_t path_ptr, uint64_t flags, uint64_t mode,
     int tid = fd_slot();
     EL0_STR((const char *)(uintptr_t)path_ptr);
     const char *path = (const char *)(uintptr_t)path_ptr;
-    
+
+    /* /dev/fb0 and /dev/input/event0 are synthetic: no VFS inode. */
+    if (dev_io_path_is_device(path)) {
+        return (uint64_t)(int64_t)dev_io_open(path, flags);
+    }
+
     int vfs_flags = VFS_O_RDONLY;
     if ((flags & 3) == 1) vfs_flags = VFS_O_WRONLY;
     else if ((flags & 3) == 2) vfs_flags = VFS_O_RDWR;
@@ -502,6 +516,9 @@ uint64_t sys_close(uint64_t fd, uint64_t a2, uint64_t a3,
             }
             return (uint64_t)(int64_t)r;
         }
+    }
+    if (dev_io_is_fd((int)fd)) {
+        return (uint64_t)(int64_t)dev_io_close((int)fd);
     }
     if (fd >= MAX_FDS) return (uint64_t)-1;
     if (tid < 0 || tid >= SCHED_MAX_TASKS) return (uint64_t)(int64_t)(-9);
@@ -847,7 +864,9 @@ static uint64_t sys_unix_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_
         const int fd = pfd[i].fd;
         int ev = 0;
 
-        if (fd >= 0) {
+        if (fd >= 0 && dev_io_is_fd(fd)) {
+            ev = dev_io_poll(fd, (uint16_t)pfd[i].events);
+        } else if (fd >= 0) {
             const int ipc = unix_is_fd(fd) ? fd : fd_pipe_end(fd);
             if (ipc >= 0 && unix_is_fd(ipc)) {
                 ev = unix_poll_fd(ipc);
