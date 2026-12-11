@@ -31,6 +31,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (script, short tag).  Order matters only for readability: the cheap static
 # checks come first so a broken build fails fast.
 SUITE = [
+    # ---- v0.73 kernel/userland split (M1 prerequisites, Lead) ----
+    ('memvma_acceptance.py', 'M1-vma'),
+    ('fbdev_acceptance.py', 'M1-fb0'),
+    ('inputdev_acceptance.py', 'M1-evdev'),
+    ('elfexec_acceptance.py', 'M1-elfdisk'),
+    ('sched_acceptance.py', 'M1-sched'),
+    ('libc_acceptance.py', 'M1-libc'),
     ('slint_gui_acceptance.py', 'static'),
     ('slint_gui_interactive_acceptance.py', 'interactive'),
     ('slint_gui_shell_acceptance.py', 'shell'),

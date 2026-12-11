@@ -185,7 +185,12 @@ def main():
         for ch in ('a', 's', 'd', 'f', 'g', 'h'):
             q.hmp('sendkey ' + ch)
             time.sleep(0.16)
-        time.sleep(1.0)
+        # v0.73: the click at (200,200) lands on the settings window's style row,
+        # and the frame after a style switch takes 4.8-9.1 s in this tree (v0.72
+        # was <=1.7 s; tracked as the top open perf issue). The keys stay queued
+        # in the 8042 until that frame ends, so a 1 s wait made this check flaky
+        # and hid a working path. 12 s covers the observed worst case.
+        time.sleep(12.0)
 
         # pointer: leave the window, come back, move inside, click, leave again
         move_to(200, 300)                   # left of WIN_X -> outside

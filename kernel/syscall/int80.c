@@ -119,6 +119,12 @@ static void int80_handler(struct moos_regs *f)
     uint64_t ret;
 
     g_calls++;
+    /* Mark that we are on the shared static IRQ stack: syscall paths that could
+     * sleep (AF_UNIX read) must degrade to -EAGAIN instead of blocking. */
+    {
+        extern void sys_set_int80_depth(int);
+        sys_set_int80_depth(1);
+    }
 
     switch (nr) {
     case V64_NR_WRITE: {
@@ -329,6 +335,10 @@ static void int80_handler(struct moos_regs *f)
         break;
     }
 
+    {
+        extern void sys_set_int80_depth(int);
+        sys_set_int80_depth(0);
+    }
     frame_set(f, FRAME_RAX, ret);
 }
 

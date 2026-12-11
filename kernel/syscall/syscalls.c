@@ -20,6 +20,18 @@
 /* Upper bound on one blocking read(2) of an AF_UNIX endpoint (see sys_read). */
 #define READ_BLOCK_MS 1000u
 
+/* v0.73: the int 0x80 (Vimtu64) gate runs on a SINGLE SHARED static IRQ stack
+ * (kernel/syscall/process.c documents this), so a syscall entered through it
+ * must never sleep - the next interrupt would land on the same stack. Only the
+ * `syscall` instruction gate has a per-process kernel stack and may block.
+ * int80.c brackets its dispatch with these, and the blocking paths below fall
+ * back to -EAGAIN while the depth is non-zero. This is exactly what the
+ * Wayland clients (int 0x80) need: they poll and retry. */
+volatile int g_int80_depth;
+
+void sys_set_int80_depth(int d) { g_int80_depth = d; }
+int sys_in_int80(void) { return g_int80_depth != 0; }
+
 /* 文件描述符表 (每任务静态) - 存储 VFS fd
  *
  * A slot names either a VFS open file (vfs_fd), a pipe end (pipe_fd) or a
@@ -418,6 +430,12 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t len,
                  * ring-3 yet, so an uninterruptible read could never be broken -
                  * documented rather than hidden. */
                 for (;;) {
+                    if (sys_in_int80()) {
+                        /* shared IRQ stack: never sleep here (see above) */
+                        wl_sock_pump_fd(pfd);
+                        return (uint64_t)(int64_t)unix_read_fd(
+                            pfd, (void *)(uintptr_t)buf, (uint32_t)len);
+                    }
                     const int r = unix_read_fd(pfd, (void *)(uintptr_t)buf,
                                                (uint32_t)len);
                     wl_sock_pump_fd(pfd);   /* dispatch pending Wayland requests */

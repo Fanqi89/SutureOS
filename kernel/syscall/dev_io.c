@@ -180,7 +180,7 @@ int dev_io_open(const char *path, uint64_t flags)
             /* The screen now belongs to user space: stop the kernel terminal
              * from painting over it (serial output keeps working). */
             console_screen_enable(0);
-            console_printf("[dev] /dev/fb0 opened fd=%d mode=%s (console handed to user space)\n",
+            console_printf("[dev] /dev/fb0 opened fd=%d mode=%s (single holder, console handed to user space)\n",
                            (int64_t)fd, fbdev_mode_text(),
                            d->nonblock ? "O_NONBLOCK" : "blocking");
         }
