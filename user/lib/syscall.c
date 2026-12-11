@@ -278,3 +278,137 @@ int ioctl(int fd, unsigned long req, void* arg) {
     const long r = __v64_syscall(16, (long)fd, (long)req, (long)(uintptr_t)arg, 0, 0);
     return (r < 0) ? v64_errno_lx(r) : 0;
 }
+
+/* ==================== W4: the rest of the Linux syscall surface ====================
+ * Every wrapper below takes the plain Linux path (__v64_syscall), so the kernel's
+ * "negative errno in rax" convention becomes -1 + errno here, exactly like the
+ * lseek/stat/unlink wrappers above. The struct layouts are the Linux x86_64 ones
+ * (sys/uio.h, sys/utsname.h, sys/resource.h) because the kernel writes those
+ * bytes at fixed offsets. Kernel side:
+ *   syscalls2.c     dup/dup2/pipe/uname/getrlimit/setrlimit/access/mkdir/rmdir
+ *   syscall_ext.c   pread64/pwrite64/readv/writev/clock_getres/clock_nanosleep/
+ *                   prlimit64/set_robust_list/rseq(->ENOSYS)
+ */
+#include <sys/resource.h>
+#include <sys/uio.h>
+#include <sys/utsname.h>
+
+int dup(int fd) {
+    const long r = __v64_syscall(V64_LX_DUP, (long)fd, 0, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : (int)r;
+}
+
+int dup2(int oldfd, int newfd) {
+    const long r = __v64_syscall(V64_LX_DUP2, (long)oldfd, (long)newfd, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : (int)r;
+}
+
+int pipe(int fds[2]) {
+    if (!fds) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_PIPE, (long)(uintptr_t)fds, 0, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {
+    if (!iov && iovcnt != 0) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_READV, (long)fd, (long)(uintptr_t)iov,
+                                 (long)iovcnt, 0, 0);
+    return (r < 0) ? (ssize_t)v64_errno_lx(r) : (ssize_t)r;
+}
+
+ssize_t writev(int fd, const struct iovec* iov, int iovcnt) {
+    if (!iov && iovcnt != 0) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_WRITEV, (long)fd, (long)(uintptr_t)iov,
+                                 (long)iovcnt, 0, 0);
+    return (r < 0) ? (ssize_t)v64_errno_lx(r) : (ssize_t)r;
+}
+
+ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
+    if (!buf && count != 0) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_PREAD64, (long)fd, (long)(uintptr_t)buf,
+                                 (long)count, (long)offset, 0);
+    return (r < 0) ? (ssize_t)v64_errno_lx(r) : (ssize_t)r;
+}
+
+ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
+    if (!buf && count != 0) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_PWRITE64, (long)fd, (long)(uintptr_t)buf,
+                                 (long)count, (long)offset, 0);
+    return (r < 0) ? (ssize_t)v64_errno_lx(r) : (ssize_t)r;
+}
+
+int uname(struct utsname* u) {
+    if (!u) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_UNAME, (long)(uintptr_t)u, 0, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int getrlimit(int resource, struct rlimit* rlim) {
+    if (!rlim) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(97, (long)resource, (long)(uintptr_t)rlim, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int setrlimit(int resource, const struct rlimit* rlim) {
+    if (!rlim) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(160, (long)resource, (long)(uintptr_t)rlim, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+/* prlimit64(302): the syscall a modern libc actually uses. pid 0 = self. */
+int prlimit(int pid, int resource, const struct rlimit* newlim,
+            struct rlimit* oldlim) {
+    const long r = __v64_syscall(V64_LX_PRLIMIT64, (long)pid, (long)resource,
+                                 (long)(uintptr_t)newlim, (long)(uintptr_t)oldlim, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int clock_gettime(int clk_id, struct timespec* tp) {
+    if (!tp) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_CLOCK_GETTIME, (long)clk_id,
+                                 (long)(uintptr_t)tp, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int clock_getres(int clk_id, struct timespec* res) {
+    const long r = __v64_syscall(V64_LX_CLOCK_GETRES, (long)clk_id,
+                                 (long)(uintptr_t)res, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int clock_nanosleep(int clk_id, int flags, const struct timespec* req,
+                    struct timespec* rem) {
+    if (!req) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_CLOCK_NANOSLEEP, (long)clk_id, (long)flags,
+                                 (long)(uintptr_t)req, (long)(uintptr_t)rem, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int nanosleep(const struct timespec* req, struct timespec* rem) {
+    if (!req) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(35, (long)(uintptr_t)req, (long)(uintptr_t)rem, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int access(const char* path, int mode) {
+    if (!path) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_ACCESS, (long)(uintptr_t)path, (long)mode, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int mkdir(const char* path, int mode) {
+    if (!path) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_MKDIR, (long)(uintptr_t)path, (long)mode, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int rmdir(const char* path) {
+    if (!path) { errno = EFAULT; return -1; }
+    const long r = __v64_syscall(V64_LX_RMDIR, (long)(uintptr_t)path, 0, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+int fsync(int fd) {
+    const long r = __v64_syscall(V64_LX_FSYNC, (long)fd, 0, 0, 0, 0);
+    return (r < 0) ? v64_errno_lx(r) : 0;
+}

@@ -37,6 +37,25 @@ SECTIONS
     }
     .rodata : ALIGN(16) { *(.rodata .rodata.* .lrodata .lrodata.*) }
     .data   : ALIGN(16) { *(.data .data.* .ldata .ldata.*) }
+    /* W4: musl's __libc_start_main walks these bounds. Without them lld/ld leaves
+     * the symbols undefined and __libc_exit_fini() calls through a garbage pointer
+     * (the classic "-0x8(%rcx) -> #PF at 0xFFFFFFF8" musl bring-up crash), so they
+     * are provided here for every user program, musl-linked or not. */
+    .preinit_array : ALIGN(8) {
+        PROVIDE_HIDDEN(__preinit_array_start = .);
+        KEEP(*(.preinit_array .preinit_array.*))
+        PROVIDE_HIDDEN(__preinit_array_end = .);
+    }
+    .init_array : ALIGN(8) {
+        PROVIDE_HIDDEN(__init_array_start = .);
+        KEEP(*(.init_array .init_array.*))
+        PROVIDE_HIDDEN(__init_array_end = .);
+    }
+    .fini_array : ALIGN(8) {
+        PROVIDE_HIDDEN(__fini_array_start = .);
+        KEEP(*(.fini_array .fini_array.*))
+        PROVIDE_HIDDEN(__fini_array_end = .);
+    }
     .bss    : ALIGN(16) { *(.bss .bss.* .lbss .lbss.*) *(COMMON) }
     .image_end : { BYTE(0); }
 

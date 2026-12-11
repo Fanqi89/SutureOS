@@ -10,6 +10,7 @@
 #include "heap.h"
 #include "pipe.h"
 #include "rtc.h"
+#include "time_source.h"      /* time_source_now_ns/best: sub-tick clock (W4 clocks) */
 #include "ring3.h"    /* ring3_active(): ring-3 fds are descriptor numbers, kernel ones are VFS fds */
 #include "signal.h"
 #include "syscall.h"
@@ -492,9 +493,14 @@ static uint64_t sys2_uname(uint64_t buf_va, uint64_t a2, uint64_t a3, uint64_t a
 
     if (u == NULL || !ptr_ok(buf_va, sizeof(*u))) return err(EFAULT_);
     memset(u, 0, sizeof(*u));
-    snprintf(u->sysname, sizeof(u->sysname), "Linux");        /* musl checks this */
+    /* §4.1 of docs/kernel-userland-split.md: sysname is SutureOS and release is
+     * the build's own version string, so `uname -a` on this kernel names this
+     * kernel instead of claiming to be Linux. (musl's startup does not read
+     * sysname; the previous "Linux" string was there for programs that sniff it
+     * and was never required by musl or glibc.) */
+    snprintf(u->sysname, sizeof(u->sysname), "SutureOS");
     snprintf(u->nodename, sizeof(u->nodename), "sutureos");
-    snprintf(u->release, sizeof(u->release), "6.1.0-sutureos");
+    snprintf(u->release, sizeof(u->release), "%s", SUTUREOS_VERSION);
     snprintf(u->version, sizeof(u->version), "SutureOS %s", SUTUREOS_VERSION);
     snprintf(u->machine, sizeof(u->machine), "x86_64");
     snprintf(u->domainname, sizeof(u->domainname), "(none)");
@@ -871,12 +877,39 @@ static uint64_t sys2_time(uint64_t tv_va, uint64_t a2, uint64_t a3, uint64_t a4,
     return now;
 }
 
+/* Nanoseconds since boot from the best registered time source (HPET at 100 MHz
+ * when the firmware has one, otherwise the 100 Hz tick). W4's acceptance found two
+ * real defects here:
+ *   - nanosleep() ignored tv_nsec entirely (only tv_sec was waited on), so a libc
+ *     asking for 20 ms returned immediately;
+ *   - CLOCK_MONOTONIC had 1-second resolution (tv_nsec was hardcoded 0).
+ * Both now use this one source. It must not depend on interrupts: a syscall runs
+ * with the timer in whatever state the caller left it, so a busy wait on
+ * g_tick_count can deadlock, while the HPET counter is read straight from MMIO.
+ * Exported for syscall_ext.c's clock_getres/clock_nanosleep. */
+uint64_t syscalls2_now_ns(void)
+{
+    return time_source_now_ns();
+}
+
+/* Real quantum of that source: 10 ns on a 100 MHz HPET, 10 ms with only the tick.
+ * This is what clock_getres(2) reports - the truth, not an idealised 1 ns. */
+uint64_t syscalls2_clock_resolution_ns(void)
+{
+    const time_source_t *best = time_source_best();
+    if (best != NULL && best->freq_hz != 0) {
+        return (1000000000ull + best->freq_hz - 1ull) / best->freq_hz;
+    }
+    return 10000000ull;
+}
+
 /* clock_gettime is registered by syscalls.c today and returned a hardcoded value;
  * syscalls2 re-registers it with the real clock. */
 static uint64_t sys2_clock_gettime(uint64_t clk_id, uint64_t tp_va, uint64_t a3,
                                    uint64_t a4, uint64_t a5, uint64_t a6)
 {
     struct linux_timespec *ts = (struct linux_timespec *)(uintptr_t)tp_va;
+    const uint64_t ns = syscalls2_now_ns();
     (void)a3; (void)a4; (void)a5; (void)a6;
 
     if (ts == NULL) return err(EFAULT_);
@@ -884,34 +917,50 @@ static uint64_t sys2_clock_gettime(uint64_t clk_id, uint64_t tp_va, uint64_t a3,
     switch (clk_id) {
     case 0:                             /* CLOCK_REALTIME */
         ts->tv_sec = (int64_t)rtc_now_epoch();
-        ts->tv_nsec = (int64_t)((rtc_uptime_seconds() * 1000u) % 1000u) * 1000000;
+        ts->tv_nsec = (int64_t)(ns % 1000000000ull);
         return 0;
     case 1:                             /* CLOCK_MONOTONIC */
-        ts->tv_sec = (int64_t)rtc_uptime_seconds();
-        ts->tv_nsec = 0;
+    case 4:                             /* CLOCK_MONOTONIC_RAW */
+    case 5:                             /* CLOCK_REALTIME_COARSE */
+    case 6:                             /* CLOCK_MONOTONIC_COARSE */
+    case 7:                             /* CLOCK_BOOTTIME */
+        /* Same source for all of them: this kernel has one monotonic counter and no
+         * per-process CPU accounting, so 4/5/6/7 alias monotonic rather than being
+         * invented. */
+        ts->tv_sec = (int64_t)(ns / 1000000000ull);
+        ts->tv_nsec = (int64_t)(ns % 1000000000ull);
         return 0;
     default:
+        /* 2/3 are CLOCK_PROCESS/THREAD_CPUTIME: no CPU accounting exists here, and
+         * reporting wall time for them would be a lie. */
         return err(EINVAL_);
     }
 }
+
+/* Milliseconds since boot from the 100 Hz scheduler tick (same helper definition
+ * above; kept as one function so nanosleep and CLOCK_MONOTONIC cannot drift). */
 
 static uint64_t sys2_nanosleep(uint64_t req_va, uint64_t rem_va, uint64_t a3,
                                uint64_t a4, uint64_t a5, uint64_t a6)
 {
     const struct linux_timespec *req = (const struct linux_timespec *)(uintptr_t)req_va;
-    uint64_t deadline_s;
+    uint64_t deadline_ns;
     (void)rem_va; (void)a3; (void)a4; (void)a5; (void)a6;
 
     if (req == NULL || !ptr_ok(req_va, sizeof(*req))) return err(EFAULT_);
-    if (req->tv_sec < 0 || req->tv_nsec < 0) return err(EINVAL_);
+    if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000) {
+        return err(EINVAL_);
+    }
+    if (req->tv_sec == 0 && req->tv_nsec == 0) return 0;
 
-    /* Bounded busy wait: there is no timer wheel to sleep on yet, and sleeping
-     * would need the scheduler (which the shell must not yield to). */
-    deadline_s = rtc_uptime_seconds() + (uint64_t)req->tv_sec;
-    while (rtc_uptime_seconds() < deadline_s) {
-        for (volatile int spin = 0; spin < 20000; spin++) {
-            __asm__ volatile("pause");
-        }
+    /* Bounded busy wait on the HPET (see syscalls2_now_ns): there is no timer
+     * wheel to sleep on yet, and yielding would need the scheduler, which this
+     * kernel's single ring-3 task must not hand its context to. Deadlines are
+     * nanosecond-accurate; the wake-up granularity is the time source's quantum. */
+    deadline_ns = syscalls2_now_ns() + (uint64_t)req->tv_sec * 1000000000ull +
+                  (uint64_t)req->tv_nsec;
+    while (syscalls2_now_ns() < deadline_ns) {
+        __asm__ volatile("pause");
     }
     return 0;
 }
@@ -1053,9 +1102,12 @@ static uint64_t sys2_getrlimit(uint64_t resource, uint64_t rlim_va, uint64_t a3,
     uint64_t *rl = (uint64_t *)(uintptr_t)rlim_va;
     (void)resource; (void)a3; (void)a4; (void)a5; (void)a6;
 
+    if (resource >= 16) return err(EINVAL_);        /* RLIMIT_NLIMITS */
     if (rl == NULL || !ptr_ok(rlim_va, 16)) return err(EFAULT_);
-    rl[0] = 0x7FFFFFFFFFFFFFFFull;      /* RLIM_INFINITY */
-    rl[1] = 0x7FFFFFFFFFFFFFFFull;
+    /* RLIM_INFINITY as user space spells it (~0UL), not 0x7fff...: a libc compares
+     * against its own RLIM_INFINITY (W4 acceptance caught the mismatch). */
+    rl[0] = ~0ull;
+    rl[1] = ~0ull;
     return 0;
 }
 
@@ -1093,13 +1145,71 @@ static uint64_t sys2_chmod(uint64_t path_va, uint64_t mode, uint64_t a3,
     return 0;                           /* mode bits are reported, not enforced */
 }
 
+/* prctl(157): the options a libc / small tool actually queries, with real storage
+ * for the ones a caller can set and read back. Anything else is -EINVAL, which is
+ * exactly how Linux answers an option it does not know.
+ *
+ * Honest notes:
+ *   - PR_SET_PDEATHSIG is stored and read back, but this kernel has no parent-death
+ *     signal delivery, so no signal is ever sent (documented, not faked);
+ *   - PR_SET_SECCOMP is refused with -EPERM because there is no seccomp filter
+ *     engine here (a fake success would silently disable the caller's sandbox);
+ *   - PR_SET_NO_NEW_PRIVS is stored (it is a promise, and the kernel has no setuid
+ *     exec path that could break it). */
+static char g_pr_name[16] = "ring3";
+static uint64_t g_pr_pdeathsig;
+static int g_pr_dumpable = 1;
+static int g_pr_no_new_privs;
+
 static uint64_t sys2_prctl(uint64_t option, uint64_t a2, uint64_t a3, uint64_t a4,
                            uint64_t a5, uint64_t a6)
 {
-    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    /* PR_SET_NAME (15) succeeds; everything else is answered with EINVAL the way
-     * Linux answers unknown options. */
-    return (option == 15) ? 0 : err(EINVAL_);
+    (void)a3; (void)a4; (void)a5; (void)a6;
+    switch (option) {
+    case 1:                             /* PR_SET_PDEATHSIG */
+        g_pr_pdeathsig = a2;
+        return 0;
+    case 2:                             /* PR_GET_PDEATHSIG */
+        if (a2 == 0 || !ptr_ok(a2, 4)) return err(EFAULT_);
+        *(int32_t *)(uintptr_t)a2 = (int32_t)g_pr_pdeathsig;
+        return 0;
+    case 3:                             /* PR_GET_DUMPABLE */
+        return ok(g_pr_dumpable);
+    case 4:                             /* PR_SET_DUMPABLE */
+        g_pr_dumpable = (int)(a2 & 1u);
+        return 0;
+    case 15:                            /* PR_SET_NAME */
+    {
+        const char *name = (const char *)(uintptr_t)a2;
+        size_t i;
+        if (name == NULL || !ptr_ok(a2, 1)) return err(EFAULT_);
+        for (i = 0; i + 1 < sizeof(g_pr_name); i++) {
+            char c = name[i];
+            if (c == '\0') break;
+            g_pr_name[i] = c;
+        }
+        g_pr_name[i] = '\0';
+        return 0;
+    }
+    case 16:                            /* PR_GET_NAME */
+    {
+        char *out = (char *)(uintptr_t)a2;
+        if (out == NULL || !ptr_ok(a2, sizeof(g_pr_name))) return err(EFAULT_);
+        memcpy(out, g_pr_name, sizeof(g_pr_name));
+        return 0;
+    }
+    case 21:                            /* PR_GET_SECCOMP */
+        return 0;                       /* no filter engine: mode 0 */
+    case 22:                            /* PR_SET_SECCOMP */
+        return err(EPERM_);
+    case 38:                            /* PR_SET_NO_NEW_PRIVS */
+        g_pr_no_new_privs = (int)(a2 != 0);
+        return 0;
+    case 39:                            /* PR_GET_NO_NEW_PRIVS */
+        return ok(g_pr_no_new_privs);
+    default:
+        return err(EINVAL_);
+    }
 }
 
 static uint64_t sys2_sched_getaffinity(uint64_t pid, uint64_t cpusetsize,
@@ -1311,6 +1421,16 @@ int syscalls2_register(void)
         reg(SYS_GETPEERNAME, sys_getpeername);
         reg(SYS_SETSOCKOPT, sys_setsockopt);
         reg(SYS_GETSOCKOPT, sys_getsockopt);
+    }
+
+    /* W4: the remaining §4.1 numbers (pread64/pwrite64/readv/writev/
+     * clock_getres/clock_nanosleep/set_robust_list/prlimit64/rseq). Called here
+     * as well as exported for kmain so the batch is live on the current boot
+     * path; syscall_ext_register() is idempotent and keeps its own counter, so
+     * this return value (printed by kmain) does not change. */
+    {
+        extern int syscall_ext_register(void);
+        (void)syscall_ext_register();
     }
 
     return (int)g_registered;

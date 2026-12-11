@@ -52,4 +52,17 @@ int     getppid(void);
 void*   mmap(void* addr, size_t len, int prot, int flags, int fd, long off);
 /* ---- 终端 ioctl（Linux 号段 16）：TCGETS/TCSETS（raw 模式）、TIOCGWINSZ ---- */
 int     ioctl(int fd, unsigned long req, void* arg);
+/* ---- W4: the rest of the Linux surface this libc gained ----
+ * dup(32)/dup2(33)/pipe(22) are real (kernel/syscall/syscalls2.c);
+ * pread64(17)/pwrite64(18) are real positioned I/O built on lseek+read/write,
+ * so their offset is limited to the kernel's 32-bit VFS seek. readv/writev live
+ * in <sys/uio.h> (POSIX), included here for convenience. */
+#include <sys/uio.h>
+
+int     dup(int fd);
+int     dup2(int oldfd, int newfd);
+int     pipe(int fds[2]);
+ssize_t pread(int fd, void* buf, size_t count, off_t offset);
+ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset);
+
 #endif /* VIMTU64_UNISTD_H */

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""SutureOS W4 libc acceptance: the Linux syscall surface from ring 3.
+
+Gate for docs/kernel-userland-split.md §4.1 work package W4:
+
+  1. `run musltest` - a ring-3 program linked against user/lib that exercises
+     printf, malloc, file I/O, dup/dup2, pipe, readv/writev, pread/pwrite, uname,
+     clock_getres/clock_nanosleep, prlimit64 and the epoll trio over a real
+     AF_UNIX socketpair. Its pass line is `[musltest] printf ok malloc ok file ok`
+     and its own accounting line is `[musltest] checks ok=N fail=0`.
+  2. The numbers that used to answer -ENOSYS are proven positively inside that run
+     (epoll_create1/epoll_ctl/epoll_wait return real values; rseq is the one
+     deliberate -ENOSYS and the fixture asserts the exact -38).
+  3. Regressions: the pre-existing `run hello` still works and `ls /mnt/fat` still
+     lists the FAT32 volume.
+
+QEMU only (this kernel has no real-hardware test rig); the log says so.
+
+  py -3 scripts/mkfat32_testimg.py
+  py -3 scripts/libc_acceptance.py
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.path.join(ROOT, 'build')
+LOG = os.path.join(BUILD, 'serial_libc.log')
+ARGS = os.path.join(BUILD, 'qemu_libc.args')
+PORT = '45931'          # W4's own QMP port range (45931-45939)
+
+
+def fixture():
+    """Fresh FAT32 test volume: a dirty one makes the boot FAT32 self-test stall."""
+    subprocess.run([sys.executable, os.path.join(ROOT, 'scripts', 'mkfat32_testimg.py')],
+                   cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    src = os.path.join(BUILD, 'fat32.img')
+    dst = os.path.join(BUILD, 'fat32_ata.img')
+    if os.path.exists(src):
+        shutil.copy2(src, dst)
+
+
+def run_qemu(keys, after=8):
+    if os.path.exists(LOG):
+        os.remove(LOG)
+    with open(ARGS, 'w', encoding='ascii', newline='') as fh:
+        fh.write('-cdrom build/sutureos.iso -boot d -smp 2 -no-reboot -no-shutdown '
+                 '-drive id=adisk,file=build/fat32_ata.img,format=raw,if=ide\n')
+    subprocess.run(['powershell', '-NoProfile', '-File',
+                    os.path.join(ROOT, 'scripts', 'qemu_boot.ps1'),
+                    '-SerialLog', 'build/serial_libc.log',
+                    '-ArgFile', 'build/qemu_libc.args',
+                    '-BootWaitSeconds', '45', '-MonitorPort', PORT,
+                    '-Keys', ';'.join(keys), '-AfterKeysSeconds', str(after)],
+                   cwd=ROOT, check=False)
+    with open(LOG, encoding='utf-8', errors='replace') as fh:
+        return fh.read()
+
+
+def send_keys(text):
+    """QMP sendkey names: one key at a time (the kernel's PS/2 ring drops bursts)."""
+    out = []
+    for ch in text:
+        if ch == ' ':
+            out.append('spc')
+        elif ch == '/':
+            out.append('slash')
+        elif ch == '.':
+            out.append('dot')
+        elif ch == '-':
+            out.append('minus')
+        else:
+            out.append(ch.lower())
+    return out
+
+
+def main():
+    fixture()
+    keys = (send_keys('run muslhello') + ['ret']
+            + send_keys('run musltest') + ['ret']
+            + send_keys('run hello') + ['ret']
+            + send_keys('ls /mnt/fat') + ['ret'])
+    log = run_qemu(keys, after=12)
+
+    m = re.search(r'\[musltest\] checks ok=(\d+) fail=(\d+)', log)
+    ok = int(m.group(1)) if m else 0
+    fail = int(m.group(2)) if m else -1
+
+    checks = [
+        # --- musl-static program (the W4 main deliverable) ------------------
+        ('run muslhello reached ring 3', '[musl] hello printf' in log),
+        ('musl printf/malloc/strlen work',
+         '[musl] hello printf n=7 strlen=64 first=A' in log),
+        # --- the small-libc fixture ----------------------------------------
+        ('run musltest reached ring 3',
+         '[musltest] printf:' in log),
+        ('gate line: printf ok malloc ok file ok',
+         '[musltest] printf ok malloc ok file ok' in log),
+        ('musltest accounting is green', fail == 0 and ok >= 18,
+         'ok=%d fail=%d' % (ok, fail)),
+        ('musltest reports RESULT PASS', '[musltest] RESULT PASS' in log),
+        # --- the numbers W4 added ------------------------------------------
+        ('pread64/pwrite64', 'ok   pread/pwrite' in log or '[musltest] pread/pwrite ok' in log),
+        ('readv/writev', '[musltest] readv/writev ok' in log),
+        ('dup', '[musltest] dup ok' in log),
+        ('dup2', '[musltest] dup2 ok' in log),
+        ('pipe', '[musltest] pipe ok' in log),
+        ('uname says SutureOS', 'sysname=SutureOS' in log),
+        ('clock_getres reports a real resolution',
+         re.search(r'\[musltest\] clock getres=\d+ns monotonic advanced=1', log) is not None),
+        ('prlimit64 answers RLIM_INFINITY', 'prlimit nofile cur=18446744073709551615' in log),
+        ('epoll over a socketpair', '[musltest] epoll(socketpair) ok' in log),
+        ('prctl set/get name', '[musltest] prctl ok' in log),
+        ('rseq is honestly -ENOSYS (-38)', 'rseq=-38' in log),
+        ('set_robust_list accepted (not stored)', 'set_robust_list=0' in log),
+        # --- regressions ----------------------------------------------------
+        ('old `run hello` still works', 'hello from Vimtu64 C userland' in log),
+        ('hello shows argc/pid', re.search(r'\[HELLO\] argc=1 argv0=user64 pid=', log) is not None),
+        ('ls /mnt/fat still lists the volume', 'HELLO.TXT' in log or 'hello.txt' in log.lower()),
+        ('no kernel PANIC', '[PANIC]' not in log and 'PANIC in Rust GUI' not in log),
+    ]
+
+    def truthy(cond):
+        return bool(cond)
+
+    passed = sum(1 for c in checks if truthy(c[1]))
+    for c in checks:
+        name, cond = c[0], c[1]
+        detail = c[2] if len(c) > 2 else ''
+        print('  [%s] %s%s' % ('ok' if truthy(cond) else 'FAIL', name,
+                               ('  (%s)' % detail) if detail and not truthy(cond) else ''))
+    total = len(checks)
+    print('[libc] checks=%d ok=%d fail=%d' % (total, passed, total - passed))
+    print('[libc] RESULT:', 'PASS' if passed == total else 'FAIL')
+    print('[libc] QEMU-only evidence (no real-hardware run)')
+    return 0 if passed == total else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

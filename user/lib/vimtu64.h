@@ -139,6 +139,28 @@ struct Fb64Info {
 #define V64_LX_LSEEK       8
 #define V64_LX_GETCWD     79
 #define V64_LX_UNLINK     87
+
+/* ---- W4 (docs/kernel-userland-split.md section 4.1): the rest of the Linux
+ * x86_64 surface this runtime now exposes. Kernel side: syscalls2.c for the
+ * file/process numbers, syscall_ext.c for pread64/pwrite64/readv/writev/
+ * clock_getres/clock_nanosleep/prlimit64. Numbers are the real Linux ones. ---- */
+#define V64_LX_PREAD64        17
+#define V64_LX_PWRITE64       18
+#define V64_LX_READV          19
+#define V64_LX_WRITEV         20
+#define V64_LX_ACCESS         21
+#define V64_LX_PIPE           22
+#define V64_LX_DUP            32
+#define V64_LX_DUP2           33
+#define V64_LX_UNAME          63
+#define V64_LX_FSYNC          74
+#define V64_LX_MKDIR          83
+#define V64_LX_RMDIR          84
+#define V64_LX_GETDENTS64     217
+#define V64_LX_CLOCK_GETTIME  228
+#define V64_LX_CLOCK_GETRES   229
+#define V64_LX_CLOCK_NANOSLEEP 230
+#define V64_LX_PRLIMIT64      302
 #define V64_INSN_MARK     0x180u  /* 只作说明：内核帧里的路径标记（用户侧看不到） */
 
 /* ---------------- 原始桩（user/lib/syscall.S）----------------
