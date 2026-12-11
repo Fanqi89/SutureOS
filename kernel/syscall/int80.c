@@ -60,6 +60,25 @@
 /* v0.58.0: AF_UNIX *named* endpoints — how a Wayland client finds the server. */
 #define V64_NR_BIND       15            /* (sockfd, name) -> 0 / -errno      */
 #define V64_NR_CONNECT    16            /* (name) -> client fd / -errno      */
+/* ---- v0.73: userland framebuffer / input bridge (docs/kernel-abi.md) ----
+ * The int 0x80 frame does NOT preserve r10, so these take at most 3 arguments.
+ *   17 ioctl(fd, request, arg)       -> 0 / -errno
+ *   18 mmap(fd, len, prot)           -> vaddr; fd < 0 means anonymous private
+ *   19 poll(struct pollfd*, n, ms)   -> ready count (revents written back)
+ *   20 lseek(fd, offset, whence)     -> new offset / -errno
+ *   21 fstat(fd, struct stat*)       -> 0 / -errno
+ */
+#define V64_NR_IOCTL   17
+#define V64_NR_MMAP    18
+#define V64_NR_POLL    19
+#define V64_NR_LSEEK   20
+#define V64_NR_FSTAT   21
+
+#define V64_PROT_READ   0x1u
+#define V64_PROT_WRITE  0x2u
+#define V64_MAP_SHARED    0x01u
+#define V64_MAP_PRIVATE   0x02u
+#define V64_MAP_ANONYMOUS 0x20u
 
 #define V64_WRITE_MAX 1024u
 
@@ -189,6 +208,42 @@ static void int80_handler(struct moos_regs *f)
         ret = (uint64_t)(int64_t)wl_named_connect((const char *)(uintptr_t)namep);
         break;
     }
+    /* ---- v0.73: userland framebuffer / input bridge ---------------------- */
+    case V64_NR_IOCTL: {
+        ret = syscall_invoke(SYS_IOCTL, frame_get(f, FRAME_RDI),
+                             frame_get(f, FRAME_RSI), frame_get(f, FRAME_RDX),
+                             0, 0, 0);
+        break;
+    }
+    case V64_NR_MMAP: {
+        /* (fd, len, prot): fd<0 asks for anonymous private memory. */
+        const int64_t fd = (int64_t)(int32_t)frame_get(f, FRAME_RDI);
+        const uint64_t len = frame_get(f, FRAME_RSI);
+        const uint64_t prot = frame_get(f, FRAME_RDX) &
+                              (V64_PROT_READ | V64_PROT_WRITE);
+        if (fd < 0)
+            ret = syscall_invoke(SYS_MMAP, 0, len, prot,
+                                 V64_MAP_PRIVATE | V64_MAP_ANONYMOUS, 0, 0);
+        else
+            ret = syscall_invoke(SYS_MMAP, 0, len, prot, V64_MAP_SHARED,
+                                 (uint64_t)fd, 0);
+        break;
+    }
+    case V64_NR_POLL:
+        ret = syscall_invoke(SYS_POLL, frame_get(f, FRAME_RDI),
+                             frame_get(f, FRAME_RSI), frame_get(f, FRAME_RDX),
+                             0, 0, 0);
+        break;
+    case V64_NR_LSEEK:
+        ret = syscall_invoke(SYS_LSEEK, frame_get(f, FRAME_RDI),
+                             frame_get(f, FRAME_RSI), frame_get(f, FRAME_RDX),
+                             0, 0, 0);
+        break;
+    case V64_NR_FSTAT:
+        ret = syscall_invoke(SYS_FSTAT, frame_get(f, FRAME_RDI),
+                             frame_get(f, FRAME_RSI), 0, 0, 0, 0);
+        break;
+
     case V64_NR_EXIT:
         /* Leave the iretq frame behind and resume the kernel launcher. */
         if (ring3_active()) {
