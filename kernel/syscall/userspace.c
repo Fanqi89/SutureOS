@@ -374,6 +374,7 @@ int userspace_create(userspace_t *us)
     if (us_alloc_tables(us) != 0) return -1;
     us->brk = USER_HEAP_START;
     us->mmap_next = USER_MMAP_START;
+    us->entry = USER_CODE_BASE;
     if (us_add_default_vmas(us) != 0) {
         us_free_tables(us);
         memset(us, 0, sizeof(*us));
@@ -471,6 +472,7 @@ int userspace_load(userspace_t *us, const uint8_t *blob, uint64_t len)
     us_unmap_all(us);
     us->brk = USER_HEAP_START;
     us->mmap_next = USER_MMAP_START;
+    us->entry = USER_CODE_BASE;
     if (us_add_default_vmas(us) != 0) return -1;
     {
         uint64_t *pt = us_pt_for(us, USER_CODE_BASE, 1);
@@ -503,8 +505,8 @@ int userspace_load(userspace_t *us, const uint8_t *blob, uint64_t len)
 
 uint64_t userspace_entry(const userspace_t *us)
 {
-    (void)us;
-    return USER_CODE_BASE;
+    if (us == NULL || us->entry == 0) return USER_CODE_BASE;
+    return us->entry;
 }
 
 uint64_t userspace_stack_top(const userspace_t *us)
@@ -569,7 +571,7 @@ int userspace_cow_fault(userspace_t *us, uint64_t fault_va)
     }
 
     if ((ptev & PTE_P) == 0) {
-        /* lazy allocation: the contract §3 rule */
+        /* lazy allocation: the contract 搂3 rule */
         if (v->type == VMA_MEMFD) {
             vma_log_fault(fault_va, "memfd-unmapped");
             return -1;
@@ -807,6 +809,127 @@ uint64_t userspace_brk(userspace_t *us, uint64_t addr)
         }
     }
     return us->brk;
+}
+
+/* ---------------- disk ELF image (W5) ------------------------------------ */
+
+void userspace_set_entry(userspace_t *us, uint64_t entry)
+{
+    if (us != NULL) us->entry = entry;
+}
+
+void userspace_reset(userspace_t *us)
+{
+    if (us == NULL || !us->in_use) return;
+    us_unmap_all(us);
+    us->brk = USER_HEAP_START;
+    us->mmap_next = USER_MMAP_START;
+    us->entry = USER_CODE_BASE;
+    us->pt = 0;
+    /* Only the stack segment is part of a freshly reset space: the image
+     * segments are described by the ELF and added by userspace_elf_map(). */
+    (void)userspace_vma_add(us, VMA_MMAP, VMA_R | VMA_W,
+                            USER_STACK_LIMIT + USER_PAGE_GUARD,
+                            USER_STACK_TOP - USER_STACK_LIMIT - USER_PAGE_GUARD);
+    us_flush(us);
+}
+
+/* Add [start,end) to the image VMA table with `rights`; adjacent runs with the
+ * same rights merge into one segment. */
+static int us_elf_add_vma(userspace_t *us, uint64_t start, uint64_t end,
+                          uint32_t rights)
+{
+    user_vma_t *cover = userspace_vma_find(us, start);
+
+    if (cover != NULL && cover->start + cover->len == start &&
+        cover->flags == rights) {
+        cover->len += end - start;                  /* extend the previous run */
+        return 0;
+    }
+    if (cover != NULL && cover->start <= start && cover->start + cover->len >= end) {
+        cover->flags |= rights;                     /* page shared with a segment */
+        return 0;
+    }
+    if (userspace_vma_add(us, VMA_IMAGE, rights, start, end - start) != 0) return -1;
+    /* merge with the segment that begins exactly at `end` when rights match */
+    {
+        user_vma_t *after = userspace_vma_find(us, end);
+        user_vma_t *me = userspace_vma_find(us, start);
+        if (after != NULL && me != NULL && after->start == end &&
+            after->flags == me->flags) {
+            me->len += after->len;
+            after->type = VMA_FREE;
+            after->flags = 0;
+            after->start = 0;
+            after->len = 0;
+        }
+    }
+    return 0;
+}
+
+int userspace_elf_map(userspace_t *us, uint64_t vaddr, uint64_t filesz,
+                      uint64_t memsz, uint32_t default_rwx,
+                      const uint8_t *page_rwx, const uint8_t *filedata)
+{
+    uint64_t start, end, data_hi;
+    uint64_t run_start = 0;
+    uint32_t run_rights = 0;
+    int have_run = 0;
+
+    if (us == NULL || !us->in_use || memsz == 0 || filedata == NULL) return -1;
+    if (filesz > memsz) return -1;
+    if (vaddr < USER_CODE_BASE || vaddr + memsz > USER_DATA_MAX) return -1;
+    if (vaddr + memsz < vaddr) return -1;
+
+    start = vaddr & ~0xFFFULL;
+    end = (vaddr + memsz + 0xFFF) & ~0xFFFULL;
+    data_hi = vaddr + filesz;
+
+    for (uint64_t p = start; p < end; p += USER_PAGE) {
+        uint64_t *pte = us_pte(us, p, 1);
+        uint64_t pa;
+        uint32_t rights;
+
+        if (pte == NULL) return -1;
+        rights = (page_rwx != NULL) ? (uint32_t)page_rwx[(p - start) / USER_PAGE]
+                                    : default_rwx;
+        rights |= VMA_R;
+        if ((rights & VMA_W) != 0 && (rights & VMA_X) != 0) rights &= ~VMA_W;
+        if ((*pte & PTE_P) == 0) {
+            pa = (uint64_t)moe_pmm_alloc(1);
+            if (pa == 0) return -1;
+            memset((void *)(uintptr_t)pa, 0, USER_PAGE);
+            *pte = (pa & ~0xFFFULL) | PTE_P | PTE_U;
+            us_note_image_page(us, p, pa & ~0xFFFULL);
+        }
+        /* file bytes of this page; [filesz,memsz) is the zeroed BSS tail */
+        if (data_hi > p && vaddr < p + USER_PAGE) {
+            const uint64_t lo = (vaddr > p) ? vaddr : p;
+            const uint64_t hi = (data_hi < p + USER_PAGE) ? data_hi : p + USER_PAGE;
+            uint8_t *dst = (uint8_t *)(uintptr_t)((*pte & PTE_ADDR_MASK) + (lo - p));
+            memcpy(dst, filedata + (lo - vaddr), (size_t)(hi - lo));
+        }
+        {
+            uint64_t f = PTE_P | PTE_U;
+            if ((rights & VMA_W) != 0) f |= PTE_W;
+            if ((rights & VMA_X) == 0) f |= PTE_NX;
+            *pte = (*pte & PTE_ADDR_MASK) | f;
+        }
+        if (have_run && rights == run_rights) {
+            continue;                               /* same run, same rights */
+        }
+        if (have_run && us_elf_add_vma(us, run_start, p, run_rights) != 0) return -1;
+        run_start = p;
+        run_rights = rights;
+        have_run = 1;
+    }
+    if (have_run && us_elf_add_vma(us, run_start, end, run_rights) != 0) return -1;
+    if (us->pt == 0) {
+        uint64_t *pt = us_pt_for(us, USER_CODE_BASE, 1);
+        us->pt = (pt != NULL) ? (uint64_t)(uintptr_t)pt : 0;
+    }
+    us_flush(us);
+    return 0;
 }
 
 /* ---------------- acceptance ---------------- */

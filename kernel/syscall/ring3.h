@@ -63,6 +63,11 @@ int user_console_read(char *buf, unsigned len);
  * Returns the exit status, or -1 when the name is unknown. */
 int user_run_builtin(const char *name);
 
+/* W5: load a statically linked ELF64 executable from the VFS and run it in a
+ * fresh VMA address space (segments mapped per PT_LOAD, 256 KiB stack). The
+ * shell command `runbig <path>` calls this. Returns the exit status or -1. */
+int user_run_disk_elf(const char *path);
+
 /* Names of the built-in programs, space separated (for `run` with no argument). */
 const char *user_builtin_list(void);
 

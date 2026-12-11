@@ -1,4 +1,4 @@
-/* SutureOS: ring-3 bring-up. See ring3.h for the design notes. */
+﻿/* SutureOS: ring-3 bring-up. See ring3.h for the design notes. */
 #include "ring3.h"
 
 #include <stitch/console.h>
@@ -7,6 +7,7 @@
 #include "el0_validate.h"
 #include "syscall.h"      /* SYS_CLOCK_GETTIME for the tick probe */
 #include "userspace.h"    /* per-process address space */
+#include "loader.h"       /* elf_read_image(): disk ELF (W5) */
 #include "process.h"      /* fork/wait4 processes of the current session */
 #include "el0_switch.h"   /* el0_kernel_state_t + entry/exit primitives */
 #include <stitch/user_context.h>
@@ -229,25 +230,83 @@ int ring3_run_init(void)
     return g_ring3_exit_code;
 }
 
-/* ---------------- general blob runner (ported libc programs) --------------- */
+/* ---------------- general blob / disk-ELF runner -------------------------- */
 
 static uint64_t user_build_argv(userspace_t *us, char *line);
 static void copy_argline(char *dst, size_t cap, const char *src);
 
 extern uint64_t moe_pmm_free_count(void);
+extern void *vfs_read_file(const char *path, size_t *len);
+extern void *lemis_heap_alloc(size_t n);
+extern void lemis_heap_free(void *p);
 
-/* Run one program as the root of a fresh process session. The program may fork()
- * children and wait4() for them; they are all destroyed when the root exits.
- *
- * `argline` (optional) is the exec argument line ("name arg1 ..."); it becomes
- * the [argc][argv..] frame at the top of the user stack, which is also how the
- * memvma acceptance picks a phase (run memvma2 -> "memvma 2"). */
+/* Disk-ELF (W5): a statically linked image starts with a 256 KiB stack, the
+ * same shape as a normal Linux process. */
+#define RING3_ELF_STACK_BYTES (256ull * 1024ull)
+/* Placeholder image for proc_root_create(): the process table entry needs an
+ * address space, and user_run_disk_elf() immediately replaces its contents with
+ * the ELF segments (nop; jmp $). */
+#define BIGELF_DUMMY_BLOB "\x90\xeb\xfe"
+
+/* Prefault the stack top, build the argv frame and drop to CPL=3 in `us`.
+ * Returns the program's exit code. The session must already be open. */
+static int user_enter_root(const char *name, userspace_t *us, const char *argline,
+                           uint64_t stack_prefault)
+{
+    uint64_t rsp;
+
+    if (stack_prefault < 4u * USER_PAGE) stack_prefault = 4u * USER_PAGE;
+    if (userspace_prefault(us, USER_STACK_TOP - stack_prefault, stack_prefault) != 0) {
+        console_printf("[user] '%s': could not back the initial stack\n",
+                       (name != NULL) ? name : "?");
+        return -1;
+    }
+    rsp = userspace_stack_top(us);
+    if (argline != NULL && argline[0] != '\0') {
+        char line[256];
+        copy_argline(line, sizeof(line), argline);
+        rsp = user_build_argv(us, line);
+        if (rsp == 0) {
+            console_printf("[user] '%s': argument line too long\n",
+                           (name != NULL) ? name : "?");
+            return -1;
+        }
+    }
+
+    g_ring3_gs.kernel_rsp = proc_current_kstack_top() - 64;
+    el0_validate_init();
+    (void)el0_grant_range(USERSPACE_VA, USERSPACE_BYTES);
+    el0_set_active(1);
+    {
+        extern void int80_init(void);
+        int80_init();
+    }
+    console_printf("[user] running '%s': va=0x%llx stack=0x%llx pml4=0x%llx\n",
+                   (name != NULL) ? name : "?", userspace_entry(us), rsp, us->pml4);
+
+    g_ring3_active = 1;
+    g_ring3_exit_code = -1;
+    g_kstate.gs_base = rdmsr(0xC0000101);
+    g_kstate.gs_kernel_base = rdmsr(0xC0000102);
+    {
+        extern void el0_enter_user_saved(uint64_t pml4, uint64_t entry,
+                                         uint64_t stack_top, el0_kernel_state_t *state);
+        el0_enter_user_saved(us->pml4, userspace_entry(us), rsp, &g_kstate);
+    }
+    g_ring3_active = 0;
+    __asm__ volatile("sti");
+    return g_ring3_exit_code;
+}
+
+/* Run one built-in flat blob as the root of a fresh process session. The
+ * program may fork() children and wait4() for them; they are all destroyed when
+ * the root exits. `argline` (optional) becomes the [argc][argv..] frame, which
+ * is how the memvma phases are selected (run memvma2 -> "memvma 2"). */
 static int user_run_blob_argv(const char *name, const uint8_t *blob, uint64_t len,
                               const char *argline)
 {
     userspace_t *us;
     int code;
-    uint64_t rsp;
     const uint64_t pmm_before = moe_pmm_free_count();
 
     if (!g_ring3_ready) {
@@ -290,58 +349,12 @@ static int user_run_blob_argv(const char *name, const uint8_t *blob, uint64_t le
         return -1;
     }
 
-    /* The stack is a lazy VMA: crt0's very first instruction reads [rsp] and the
-     * argv frame below is written by the kernel, so the top of the stack has to
-     * be backed before the first iretq. */
     console_printf("[vma] pmm free before=%llu (program '%s')\n",
                    pmm_before, (name != NULL) ? name : "?");
-    if (userspace_prefault(us, USER_STACK_TOP - 4u * USER_PAGE, 4u * USER_PAGE) != 0) {
-        console_printf("[user] '%s': could not back the initial stack\n",
-                       (name != NULL) ? name : "?");
-        proc_session_end();
-        return -1;
-    }
-    rsp = userspace_stack_top(us);
-    if (argline != NULL && argline[0] != '\0') {
-        char line[256];
-        copy_argline(line, sizeof(line), argline);
-        rsp = user_build_argv(us, line);
-        if (rsp == 0) {
-            console_printf("[user] '%s': argument line too long\n",
-                           (name != NULL) ? name : "?");
-            proc_session_end();
-            return -1;
-        }
-    }
-
-    g_ring3_gs.kernel_rsp = proc_current_kstack_top() - 64;
-    el0_validate_init();
-    (void)el0_grant_range(USERSPACE_VA, USERSPACE_BYTES);
-    el0_set_active(1);
-    {
-        extern void int80_init(void);
-        int80_init();
-    }
-
-    console_printf("[user] running '%s': va=0x%llx len=%llu stack=0x%llx pml4=0x%llx\n",
-                   (name != NULL) ? name : "?", USER_CODE_BASE, len,
-                   rsp, us->pml4);
-
-    g_ring3_active = 1;
-    g_ring3_exit_code = -1;
-    g_kstate.gs_base = rdmsr(0xC0000101);
-    g_kstate.gs_kernel_base = rdmsr(0xC0000102);
-    {
-        extern void el0_enter_user_saved(uint64_t pml4, uint64_t entry,
-                                         uint64_t stack_top, el0_kernel_state_t *state);
-        el0_enter_user_saved(us->pml4, userspace_entry(us), rsp, &g_kstate);
-    }
-    g_ring3_active = 0;
-    __asm__ volatile("sti");
-
-    code = g_ring3_exit_code;
-    console_printf("[user] '%s' exited with %d\n",
-                   (name != NULL) ? name : "?", (int64_t)code);
+    code = user_enter_root(name, us, argline, 4u * USER_PAGE);
+    if (code >= 0)
+        console_printf("[user] '%s' exited with %d\n",
+                       (name != NULL) ? name : "?", (int64_t)code);
     /* The session is over: every child the program may have left behind is
      * destroyed here (nothing is running any more, so their kernel stacks can be
      * handed back to the PMM). */
@@ -355,6 +368,104 @@ static int user_run_blob_argv(const char *name, const uint8_t *blob, uint64_t le
 int user_run_blob(const char *name, const uint8_t *blob, uint64_t len)
 {
     return user_run_blob_argv(name, blob, len, NULL);
+}
+
+/* W5: load a statically linked ELF64 executable from the VFS (the FAT32 system
+ * volume) and run it in a fresh address space built by the VMA loader - the
+ * image is *not* copied into the old 16-page window. Segments get their ELF
+ * rights (R-X / RW+NX, BSS zeroed), the stack is 256 KiB and argv[0] is the
+ * path. The shell command `runbig <path>` calls this (shell.c is Lead's file). */
+int user_run_disk_elf(const char *path)
+{
+    userspace_t *us;
+    uint8_t *file;
+    size_t len = 0;
+    elf_seg_t segs[ELF_SEG_MAX];
+    int nseg = 0, code;
+    uint64_t entry = 0, end = 0;
+    const uint64_t pmm_before = moe_pmm_free_count();
+
+    if (path == NULL || path[0] == '\0') return -1;
+    if (!g_ring3_ready) {
+        sse_enable();
+        g_ring3_ready = 1;
+    }
+    wrmsr(0xC0000102, (uint64_t)(uintptr_t)&g_ring3_gs);
+
+    file = (uint8_t *)vfs_read_file(path, &len);
+    if (file == NULL || len < 64) {
+        console_printf("[bigelf] %s: cannot read the file\n", path);
+        if (file != NULL) lemis_heap_free(file);
+        return -1;
+    }
+    if (elf_read_image(file, len, &entry, segs, &nseg, &end) != 0) {
+        console_printf("[bigelf] %s: not a static ELF64 executable inside "
+                       "0x%llx..0x%llx\n", path, USER_CODE_BASE, USER_DATA_MAX);
+        lemis_heap_free(file);
+        return -1;
+    }
+    console_printf("[bigelf] load entry=0x%llx segments=%d total=0x%llx\n",
+                   entry, (int64_t)nseg, end);
+
+    if (proc_session_begin() != 0) {
+        console_printf("[bigelf] a ring-3 session is already running\n");
+        lemis_heap_free(file);
+        return -1;
+    }
+    if (proc_root_create("bigelf", (const uint8_t *)BIGELF_DUMMY_BLOB, 3) != 0) {
+        console_printf("[bigelf] cannot create an address space\n");
+        proc_session_end();
+        lemis_heap_free(file);
+        return -1;
+    }
+    us = proc_root_us();
+    if (us == NULL) {
+        proc_session_end();
+        lemis_heap_free(file);
+        return -1;
+    }
+
+    console_printf("[vma] pmm free before=%llu (program '%s')\n", pmm_before, path);
+    /* Replace the placeholder image with the segments of the file. The image
+     * pages are copies, so the file buffer is released before entering user
+     * mode (it may be the most of a MiB). */
+    userspace_reset(us);
+    for (int i = 0; i < nseg; i++) {
+        const uint32_t rwx = VMA_R |
+                             (((segs[i].flags & ELF_PF_W) != 0) ? VMA_W : 0) |
+                             (((segs[i].flags & ELF_PF_X) != 0) ? VMA_X : 0);
+        const uint64_t np = (((segs[i].vaddr & ~0xFFFULL) + segs[i].memsz +
+                              0xFFFULL) & ~0xFFFULL) / USER_PAGE;
+        uint8_t *rights = NULL;
+        int rc;
+        if (np <= 4096u) rights = (uint8_t *)lemis_heap_alloc((size_t)np);
+        if (rights != NULL &&
+            elf_segment_rights(file, len, &segs[i], rights, np) < 0) rights = NULL;
+        rc = userspace_elf_map(us, segs[i].vaddr, segs[i].filesz, segs[i].memsz,
+                               rwx, rights, file + segs[i].offset);
+        if (rights != NULL) lemis_heap_free(rights);
+        if (rc != 0) {
+            console_printf("[bigelf] %s: mapping segment %d failed\n", path,
+                           (int64_t)i);
+            proc_session_end();
+            lemis_heap_free(file);
+            return -1;
+        }
+        console_printf("[bigelf] seg %d vaddr=0x%llx filesz=0x%llx memsz=0x%llx "
+                       "flags=%x\n", (int64_t)i, segs[i].vaddr, segs[i].filesz,
+                       segs[i].memsz, (uint64_t)segs[i].flags);
+    }
+    userspace_set_entry(us, entry);
+    lemis_heap_free(file);
+
+    code = user_enter_root(path, us, path, RING3_ELF_STACK_BYTES);
+    if (code >= 0)
+        console_printf("[user] '%s' exited with %d\n", path, (int64_t)code);
+    proc_session_end();
+    console_printf("[vma] pmm free after=%llu delta=%lld\n",
+                   moe_pmm_free_count(),
+                   (long long)moe_pmm_free_count() - (long long)pmm_before);
+    return code;
 }
 
 /* ---------------- built-in program registry ---------------- */

@@ -19,6 +19,7 @@
 #include "el0_validate.h"
 #include "syscall.h"
 #include "mmu.h"
+#include "userspace.h"   /* VMA_* rights, image window */
 #include <stitch/user_context.h>
 #include "task.h"
 #include "vfs.h"
@@ -47,37 +48,126 @@ struct elf64_phdr {
     uint64_t p_filesz, p_memsz, p_align;
 } __attribute__((packed));
 
+struct elf64_shdr {
+    uint32_t sh_name, sh_type;
+    uint64_t sh_flags, sh_addr, sh_offset, sh_size;
+    uint32_t sh_link, sh_info;
+    uint64_t sh_addralign, sh_entsize;
+} __attribute__((packed));
+
+#define SHF_WRITE     0x1u
+#define SHF_ALLOC     0x2u
+#define SHF_EXECINSTR 0x4u
+
+int elf_read_image(const void *buf, size_t len, uint64_t *out_entry,
+                   elf_seg_t *segs, int *out_nseg, uint64_t *out_end)
+{
+    const struct elf64_ehdr *eh = (const struct elf64_ehdr *)buf;
+    int n = 0;
+    uint64_t end = 0;
+
+    if (buf == NULL || len < sizeof(struct elf64_ehdr)) return -1;
+    if (*(const uint32_t *)eh->e_ident != ELF_MAGIC) return -1;
+    if (eh->e_type != ET_EXEC || eh->e_machine != EM_X86_64) return -1;
+    if (eh->e_phnum == 0 || eh->e_phnum > 64) return -1;
+    if (eh->e_phentsize < sizeof(struct elf64_phdr)) return -1;
+    if (eh->e_phoff > len ||
+        (uint64_t)eh->e_phnum * eh->e_phentsize > len - eh->e_phoff)
+        return -1;
+
+    for (int i = 0; i < eh->e_phnum; i++) {
+        const struct elf64_phdr *ph = (const struct elf64_phdr *)
+            ((const uint8_t *)buf + eh->e_phoff + (uint64_t)i * eh->e_phentsize);
+        uint64_t seg_end;
+
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
+        if (ph->p_offset > len || ph->p_filesz > len - ph->p_offset) return -1;
+        if (ph->p_filesz > ph->p_memsz) return -1;
+        if (ph->p_vaddr < USER_CODE_BASE) return -1;      /* below the image window */
+        seg_end = ph->p_vaddr + ph->p_memsz;
+        if (seg_end < ph->p_vaddr || seg_end > USER_DATA_MAX) return -1;
+        if (n >= ELF_SEG_MAX) return -1;
+        segs[n].vaddr = ph->p_vaddr;
+        segs[n].filesz = ph->p_filesz;
+        segs[n].memsz = ph->p_memsz;
+        segs[n].offset = ph->p_offset;
+        segs[n].flags = ph->p_flags;
+        n++;
+        if (seg_end > end) end = seg_end;
+    }
+    if (n == 0) return -1;
+    if (eh->e_entry < USER_CODE_BASE || eh->e_entry >= end) return -1;
+    *out_entry = eh->e_entry;
+    *out_nseg = n;
+    *out_end = (end + 0xFFF) & ~0xFFFULL;
+    return 0;
+}
+
+int elf_segment_rights(const void *buf, size_t len, const elf_seg_t *seg,
+                       uint8_t *out, uint64_t out_cap)
+{
+    const struct elf64_ehdr *eh = (const struct elf64_ehdr *)buf;
+    const uint64_t start = seg->vaddr & ~0xFFFULL;
+    const uint64_t end = (seg->vaddr + seg->memsz + 0xFFF) & ~0xFFFULL;
+    const uint64_t np = (end - start) / 4096u;
+    uint32_t base;
+
+    if (buf == NULL || seg == NULL || out == NULL || np == 0 || np > out_cap)
+        return -1;
+    /* Default from the program header, with W^X resolved by preferring X. */
+    base = VMA_R;
+    if ((seg->flags & ELF_PF_W) != 0 && (seg->flags & ELF_PF_X) == 0) base |= VMA_W;
+    if ((seg->flags & ELF_PF_X) != 0) base |= VMA_X;
+    for (uint64_t p = 0; p < np; p++) out[p] = (uint8_t)base;
+
+    /* Refine from the section table: exec sections are R-X, everything else that
+     * is allocated is RW. A page touched by both keeps X (the stricter side). */
+    if (eh->e_shoff != 0 && eh->e_shnum != 0 &&
+        eh->e_shentsize >= sizeof(struct elf64_shdr) &&
+        eh->e_shoff <= len &&
+        (uint64_t)eh->e_shnum * eh->e_shentsize <= len - eh->e_shoff) {
+        for (int i = 0; i < eh->e_shnum; i++) {
+            const struct elf64_shdr *sh = (const struct elf64_shdr *)
+                ((const uint8_t *)buf + eh->e_shoff + (uint64_t)i * eh->e_shentsize);
+            uint64_t first, last, p;
+
+            if ((sh->sh_flags & SHF_ALLOC) == 0 || sh->sh_size == 0) continue;
+            if (sh->sh_addr < start || sh->sh_addr >= end) continue;
+            first = (sh->sh_addr - start) / 4096u;
+            last = (sh->sh_addr + sh->sh_size - 1 - start) / 4096u;
+            if (last >= np) last = np - 1;
+            for (p = first; p <= last; p++) {
+                if ((sh->sh_flags & SHF_EXECINSTR) != 0) out[p] = VMA_R | VMA_X;
+                else out[p] = VMA_R | VMA_W;
+            }
+        }
+    }
+    return (int)np;
+}
+
+/* Legacy identity probe: parse the same headers and copy the segments to their
+ * link addresses (the kernel identity mapping). It is not the ring-3 loader any
+ * more - that is user_run_disk_elf() + userspace_elf_map(). */
 int elf_load_user(const void *buf, size_t len,
                   uint64_t *out_entry, uint64_t *out_base, uint64_t *out_end)
 {
-    if (len < sizeof(struct elf64_ehdr)) return -1;
-    const struct elf64_ehdr *eh = buf;
-    if (*(uint32_t *)eh->e_ident != ELF_MAGIC) return -1;
-    if (eh->e_type != ET_EXEC || eh->e_machine != EM_X86_64) return -1;
+    elf_seg_t segs[ELF_SEG_MAX];
+    uint64_t entry, end, base = ~0ULL;
+    int n = 0;
 
-    uint64_t min_v = ~0ULL, max_v = 0;
-    for (int i = 0; i < eh->e_phnum; i++) {
-        const struct elf64_phdr *ph = (void *)((uint8_t *)buf + eh->e_phoff + i * eh->e_phentsize);
-        if (ph->p_type != PT_LOAD) continue;
-        if (ph->p_vaddr < min_v) min_v = ph->p_vaddr & ~4095;
-        if (ph->p_vaddr + ph->p_memsz > max_v) max_v = (ph->p_vaddr + ph->p_memsz + 4095) & ~4095;
-    }
-    if (min_v == ~0ULL) return -1;
-
-    *out_base = min_v;
-    *out_end  = max_v;
-    *out_entry = eh->e_entry;
-
-    for (int i = 0; i < eh->e_phnum; i++) {
-        const struct elf64_phdr *ph = (void *)((uint8_t *)buf + eh->e_phoff + i * eh->e_phentsize);
-        if (ph->p_type != PT_LOAD) continue;
-        uint8_t *dst = (uint8_t *)(uintptr_t)ph->p_vaddr;
-        const uint8_t *src = (const uint8_t *)buf + ph->p_offset;
-        memset(dst, 0, ph->p_memsz);
-        memcpy(dst, src, ph->p_filesz);
+    if (elf_read_image(buf, len, &entry, segs, &n, &end) != 0) return -1;
+    for (int i = 0; i < n; i++) {
+        uint8_t *dst = (uint8_t *)(uintptr_t)segs[i].vaddr;
+        memset(dst, 0, (size_t)segs[i].memsz);
+        memcpy(dst, (const uint8_t *)buf + segs[i].offset, (size_t)segs[i].filesz);
+        if (segs[i].vaddr < base) base = segs[i].vaddr;
         console_printf("[loader] PT_LOAD vaddr=%p filesz=%llu memsz=%llu flags=%x\n",
-                       (void*)ph->p_vaddr, ph->p_filesz, ph->p_memsz, ph->p_flags);
+                       (void *)segs[i].vaddr, segs[i].filesz, segs[i].memsz,
+                       (uint64_t)segs[i].flags);
     }
+    *out_entry = entry;
+    *out_base = base;
+    *out_end = end;
     return 0;
 }
 

@@ -87,6 +87,7 @@ typedef struct {
     user_vma_t vma[USER_VMA_MAX];
     uint64_t brk;               /* current program break (heap top) */
     uint64_t mmap_next;         /* next mmap VA candidate */
+    uint64_t entry;             /* user rip for the next iretq (default CODE_BASE) */
     int      in_use;
 } userspace_t;
 
@@ -165,6 +166,27 @@ int userspace_protect(userspace_t *us, uint64_t va, uint64_t len, uint32_t rwx);
 /* brk(2): query with addr == 0, grow (lazy) or shrink (frees pages). Returns the
  * current break (also on failure, POSIX brk semantics). */
 uint64_t userspace_brk(userspace_t *us, uint64_t addr);
+
+/* ---------------- disk ELF image (W5) ------------------------------------ */
+
+/* Drop the image/heap/mmap segments and their frames (keeps the page tables and
+ * the lazily grown stack); the caller then maps the ELF segments and calls
+ * userspace_set_entry(). */
+void userspace_reset(userspace_t *us);
+
+/* Map one ELF PT_LOAD segment into the image window: pages come from the PMM,
+ * `filedata` is copied over [vaddr, vaddr+filesz) and the [filesz, memsz) tail
+ * stays zero (BSS). Rights come either from `default_rwx` (VMA_R|VMA_W|VMA_X) or
+ * from `page_rwx`, one byte per 4 KiB page starting at vaddr&~0xFFF (that is how
+ * elf_segment_rights() splits a GNU-ld RWX segment into R-X text and RW data);
+ * W+X is refused by preferring X. Pages with identical rights become one VMA.
+ * Returns 0 / -1. */
+int userspace_elf_map(userspace_t *us, uint64_t vaddr, uint64_t filesz,
+                      uint64_t memsz, uint32_t default_rwx,
+                      const uint8_t *page_rwx, const uint8_t *filedata);
+
+/* The entry point the next iretq must use (ELF e_entry). */
+void userspace_set_entry(userspace_t *us, uint64_t entry);
 
 /* Self test: two spaces both at USER_CODE_BASE with distinct pages, the kernel
  * map shared, guards absent, a lazy stack page allocated on demand and a COW
