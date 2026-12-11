@@ -12,7 +12,14 @@
 #include <stitch/cpu_context.h>
 #include <stitch/user_context.h>
 
-#define SCHED_MAX_TASKS 16
+/* W2 (docs/kernel-userland-split.md §6): the task table grew from 16 to 64
+ * slots. The per-task 4 KiB kernel stack is no longer inlined in the struct
+ * (64 x 4 KiB = 256 KiB of .bss plus a 256 KiB memset inside sched_init):
+ * sched_create() takes one page from the PMM on demand and sched_release()
+ * gives it back, so the table itself stays small and the boot log can state
+ * `max_tasks=64 stack=heap`. */
+#define SCHED_MAX_TASKS 64
+#define SCHED_STACK_WORDS 512        /* 4 KiB kernel stack per task */
 
 typedef enum sched_task_state {
     SCHED_TASK_UNUSED = 0,
@@ -26,7 +33,7 @@ typedef struct sched_task {
     sched_task_state_t  state;
     void              (*func)(void *);
     void               *arg;
-    uint64_t            stack[512];  /* 4KB stack */
+    uint64_t           *stack;       /* 4 KiB kernel stack, PMM-allocated */
 } sched_task_t;
 
 typedef struct sched_cpu {
@@ -42,6 +49,17 @@ extern sched_cpu_t sched_cpu;
 void sched_init(void);
 int  sched_create(void (*func)(void *), void *arg);
 int  sched_create_idle(void);
+/* Release a task slot created by sched_create()/sched_create_idle() and give its
+ * kernel stack page back to the PMM. The idle task and the shell never call
+ * this; it exists for the 40-task table gate and for a future task exit path. */
+void sched_release(int tid);
+/* Live (non-UNUSED) task slots, diagnostics for `[sched] stats`. */
+int  sched_live_tasks(void);
+/* Create `want` throw-away tasks, verify the ids are distinct and inside the
+ * table, then release them. Prints one line:
+ *   [sched] task table stress created=N slots=64 ok=1
+ * Returns 0 on success, -1 when the table could not hold them. */
+int  sched_stress_task_table(int want);
 void sched_yield(void);
 void sched_shutdown(void);
 void sched_start(void);

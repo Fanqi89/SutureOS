@@ -575,6 +575,12 @@ extern const uint8_t _binary_fbtest_bin_start[];
 extern const uint8_t _binary_fbtest_bin_size[];
 extern const uint8_t _binary_evtest_bin_start[];
 extern const uint8_t _binary_evtest_bin_size[];
+extern const uint8_t _binary_preempt_bin_start[];
+extern const uint8_t _binary_preempt_bin_end[];
+extern const uint8_t _binary_preempt_bin_size[];
+extern const uint8_t _binary_blk_bin_start[];
+extern const uint8_t _binary_blk_bin_end[];
+extern const uint8_t _binary_blk_bin_size[];
 
 typedef struct {
     const char *name;
@@ -616,6 +622,11 @@ static const user_program_t g_programs[] = {
     { "evtest", _binary_evtest_bin_start, _binary_evtest_bin_size },
     { "musltest", _binary_musltest_bin_start, _binary_musltest_bin_size },
     { "muslhello", _binary_muslhello_bin_start, _binary_muslhello_bin_size },
+    /* W2 scheduling acceptance (task-13): `run preempt` (two self-spinning
+     * children, heartbeat interleaving = timer preemption) and `run blk`
+     * (blocking read/poll + the socketpair distinct-fd regression). */
+    { "preempt", _binary_preempt_bin_start, _binary_preempt_bin_size },
+    { "blk", _binary_blk_bin_start, _binary_blk_bin_size },
 };
 
 /* Argument line for the variant entries (NULL = no argv frame). */
@@ -899,7 +910,8 @@ const char *user_builtin_list(void)
 {
     return "hello probe shell sigtest forktest "
            "rls rcat rcp rmv rrm rmkdir rtouch rdf "
-           "wlprobe wlclient wltwo memvma memvma2 memvma3 memvma4 desktop";
+           "wlprobe wlclient wltwo memvma memvma2 memvma3 memvma4 desktop "
+           "fbtest evtest preempt blk";
 }
 
 /* ---------------- acceptance ---------------- */

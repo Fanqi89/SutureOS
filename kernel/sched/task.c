@@ -11,11 +11,20 @@
 #include <stitch/string.h>
 #include <stitch/console.h>
 #include <stitch/selftest.h>
+#include "sched_stats.h"
+#include "waitq.h"
+
+/* Physical pages for the per-task kernel stacks (W2). One page each, taken on
+ * demand so the 64-slot table does not cost 256 KiB of .bss. */
+extern uintptr_t moe_pmm_alloc(uint32_t n);
+extern void      moe_pmm_free(uintptr_t base, uint32_t n);
 
 sched_cpu_t sched_cpu;
 volatile bool g_need_resched = false;
 
-/* Idle task: check for reschedule flag and yield when needed */
+/* Idle task: check for reschedule flag and yield when needed.
+ * W2: before halting, tell the statistics layer that the CPU is going to sleep,
+ * so the next timer tick can be counted as an idle tick. */
 static void idle_task(void *arg) {
     (void)arg;
     for (;;) {
@@ -23,6 +32,7 @@ static void idle_task(void *arg) {
             g_need_resched = false;
             sched_yield();
         }
+        sched_stats_on_suspend();
         __asm__ volatile("hlt");
     }
 }
@@ -40,6 +50,9 @@ static void sched_trampoline(void) {
     }
 }
 
+/* forward declaration: the table-stress gate reuses this throw-away body */
+static void sched_test_task_a(void *arg);
+
 void sched_init(void) {
     memset(&sched_cpu, 0, sizeof(sched_cpu));
     sched_cpu.current = -1;
@@ -51,13 +64,18 @@ int sched_create(void (*func)(void *), void *arg) {
     for (int i = 0; i < SCHED_MAX_TASKS; i++) {
         if (sched_cpu.tasks[i].state == SCHED_TASK_UNUSED) {
             sched_task_t *t = &sched_cpu.tasks[i];
+            uintptr_t stack = moe_pmm_alloc(1);       /* 4 KiB kernel stack */
+            if (stack == 0) return -1;
             memset(t, 0, sizeof(*t));
+            t->stack = (uint64_t *)stack;
             t->state = SCHED_TASK_RUNNABLE;
             t->func = func;
             t->arg = arg;
             /* Set up initial context: rip = trampoline, rsp = stack top */
             t->context.rip = (uint64_t)sched_trampoline;
-            t->context.rsp = (uint64_t)&t->stack[511];
+            /* Keep the stack top exactly where the old inline array put it
+             * (&stack[511]); the trampoline's call/ABI alignment depends on it. */
+            t->context.rsp = (uint64_t)(stack + (SCHED_STACK_WORDS - 1) * 8u);
             t->context.rflags = 0x202;  /* IF=1, bit 1 reserved=1 */
             t->context.fs_base = 0;
             t->context.kgs_base = 0;
@@ -66,6 +84,48 @@ int sched_create(void (*func)(void *), void *arg) {
         }
     }
     return -1;
+}
+
+/* Release a task slot and return its stack page. Never called for the currently
+ * running task (there is no task-exit path yet: sched_shutdown() only marks a
+ * zombie), which is why this is only used by the table gate. */
+void sched_release(int tid) {
+    if (tid < 0 || tid >= SCHED_MAX_TASKS) return;
+    sched_task_t *t = &sched_cpu.tasks[tid];
+    if (t->stack != NULL) {
+        moe_pmm_free((uintptr_t)t->stack, 1);
+        t->stack = NULL;
+    }
+    memset(t, 0, sizeof(*t));
+    t->state = SCHED_TASK_UNUSED;
+    if (sched_cpu.current == tid) sched_cpu.current = -1;
+}
+
+int sched_live_tasks(void) {
+    int n = 0;
+    for (int i = 0; i < SCHED_MAX_TASKS; i++)
+        if (sched_cpu.tasks[i].state != SCHED_TASK_UNUSED) n++;
+    return n;
+}
+
+int sched_stress_task_table(int want) {
+    int ids[SCHED_MAX_TASKS];
+    int made = 0;
+    int ok = 1;
+
+    if (want <= 0 || want > SCHED_MAX_TASKS) return -1;
+    for (int i = 0; i < want; i++) {
+        ids[i] = sched_create(sched_test_task_a, NULL);
+        if (ids[i] < 0) { ok = 0; break; }
+        made++;
+        for (int j = 0; j < i; j++)
+            if (ids[j] == ids[i]) ok = 0;         /* two tasks, one slot */
+        if (ids[i] >= SCHED_MAX_TASKS) ok = 0;
+    }
+    for (int i = 0; i < made; i++) sched_release(ids[i]);
+    console_printf("[sched] task table stress created=%d slots=%d ok=%d\n",
+                   made, SCHED_MAX_TASKS, ok);
+    return ok ? 0 : -1;
 }
 
 /* Create and start the idle task (must be called before enabling interrupts) */
@@ -104,6 +164,7 @@ void sched_yield(void) {
     int prev = sched_cpu.current;
     sched_cpu.current = next;
     sched_cpu.tasks[next].state = SCHED_TASK_RUNNING;
+    sched_stats_on_switch();
     if (prev >= 0) {
         cinux_context_switch(&sched_cpu.tasks[prev].context, &sched_cpu.tasks[next].context);
     } else {

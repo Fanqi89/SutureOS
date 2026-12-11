@@ -261,6 +261,15 @@ static void proc_switch_to(int next)
      * shares the whole kernel half), so the CR3 switch can happen before the stack
      * switch. */
     write_cr3(nx->us.pml4);
+    /* W2: a timer interrupt taken while this process runs at CPL=3 must land on
+     * this process's own kernel stack, otherwise switching tasks *inside* the
+     * ISR would overwrite the shared static IRQ stack (arch/x86_64/gdt_idt.c
+     * vim_kernel_stack) and the next interrupt would destroy the parked frame.
+     * Same value the `syscall` gate loads from %gs:8. */
+    {
+        extern void vim_tss_set_rsp0(uint64_t rsp0);
+        vim_tss_set_rsp0(nx->kstack_top - 64);
+    }
     proc_ctx_switch(&prev->ksp, &nx->ksp);
     /* Resumed: another switch picked us and made us RUNNING again. */
 }
@@ -667,4 +676,137 @@ int proc_selftest(void)
         return 1;
     }
     return 0;
+}
+
+/* ============================================================================
+ * W2 scheduling seams (docs/kernel-userland-split.md §6, task-13)
+ *
+ * Additive only: everything here is called from kernel/sched (the wait queues
+ * and the 100 Hz tick hook). The cooperative scheduler above keeps its exact
+ * semantics; these functions only expose what a preemptive/blocking caller needs.
+ * ==========================================================================*/
+
+/* Number of live (FREE-excluded) processes of the session. */
+static int proc_live_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < PROC_MAX; i++)
+        if (g_procs[i].state != PROC_FREE) n++;
+    return n;
+}
+
+/* Runnable processes other than the running one. */
+int proc_runnable_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < PROC_MAX; i++) {
+        if (i == g_current) continue;
+        if (g_procs[i].state == PROC_RUNNABLE) n++;
+    }
+    return n;
+}
+
+/* Slot index of the running process, or -1. */
+int proc_current_index(void)
+{
+    return g_current;
+}
+
+/* State of a process slot (PROC_*), for diagnostics: -1 when out of range. */
+int proc_slot_state(int slot)
+{
+    if (slot < 0 || slot >= PROC_MAX) return -1;
+    return g_procs[slot].state;
+}
+
+/* ---- preemption ----------------------------------------------------------
+ * Called once per system tick (100 Hz) from kernel/sched/sched_stats.c, which
+ * itself is called from kernel_timer_tick_c() on the BSP *after* g_tick_count
+ * was bumped and *before* the EOI. Because proc_switch_to() now points
+ * TSS.rsp0 at the running process's kernel stack, this runs on that stack and
+ * a context switch here is safe: the parked frame (interrupt frame + this call
+ * chain) stays on the preempted process's own stack, and resuming it returns
+ * through proc_tick_preempt -> sched_tick_hook -> ISR epilogue -> iretq.
+ *
+ * Policy: plain round-robin with a one-tick (10 ms) slice, which is what
+ * "preemptive" means for this kernel until a real priority policy exists.
+ * Kernel tasks are NOT preempted here (only ring-3 processes are).
+ */
+/* Diagnostics for the acceptance: how often the tick reached us and why it did
+ * or did not switch (readable through `schedstat`, never printed from the ISR). */
+static volatile uint32_t g_preempt_calls;
+static volatile uint32_t g_preempt_no_proc;
+static volatile uint32_t g_preempt_no_peer;
+static volatile uint32_t g_preempt_bad_state;
+
+void proc_preempt_stats(uint32_t *calls, uint32_t *no_proc, uint32_t *no_peer,
+                        uint32_t *bad_state)
+{
+    if (calls) *calls = g_preempt_calls;
+    if (no_proc) *no_proc = g_preempt_no_proc;
+    if (no_peer) *no_peer = g_preempt_no_peer;
+    if (bad_state) *bad_state = g_preempt_bad_state;
+}
+
+void proc_tick_preempt(void)
+{
+    proc_t *p = proc_current();
+
+    g_preempt_calls++;
+    if (p == NULL) { g_preempt_no_proc++; return; }        /* no session running */
+    if (p->state != PROC_RUNNING) { g_preempt_bad_state++; return; }
+    if (proc_runnable_count() <= 0) { g_preempt_no_peer++; return; }
+
+    p->state = PROC_RUNNABLE;
+    if (!proc_schedule()) {
+        /* Should not happen (a runnable peer exists); stay consistent. */
+        if (g_current >= 0 && g_procs[g_current].state == PROC_RUNNABLE)
+            g_procs[g_current].state = PROC_RUNNING;
+    }
+}
+
+/* ---- blocking ------------------------------------------------------------
+ * proc_block_self(): mark the caller BLOCKED and hand the CPU to the next
+ * runnable process. Returns 1 when another process was switched to (the caller
+ * is resumed later, already RUNNING again), 0 when nothing else could run (the
+ * caller is left RUNNING so it may halt on its own stack), -1 when not in a
+ * process.
+ */
+int proc_block_self(void)
+{
+    proc_t *p = proc_current();
+
+    if (p == NULL) return -1;
+    if (p->state != PROC_RUNNING) return 0;
+    p->state = PROC_BLOCKED;
+    if (proc_schedule()) return 1;
+    if (g_procs[g_current].state == PROC_BLOCKED)
+        g_procs[g_current].state = PROC_RUNNING;
+    return 0;
+}
+
+/* Wake a blocked process slot (no-op unless that slot is PROC_BLOCKED). */
+void proc_wake_slot(int slot)
+{
+    if (slot < 0 || slot >= PROC_MAX) return;
+    if (g_procs[slot].state == PROC_BLOCKED) g_procs[slot].state = PROC_RUNNABLE;
+}
+
+/* Wake every blocked process of the session (the I/O producers do not know
+ * which process is waiting on which queue; the sleepers re-check their own
+ * condition right after the broadcast). */
+void proc_wake_all(void)
+{
+    for (int i = 0; i < PROC_MAX; i++)
+        if (g_procs[i].state == PROC_BLOCKED) g_procs[i].state = PROC_RUNNABLE;
+}
+
+/* Diagnostics: one line with the process-level picture.
+ *   [sched] procs live=N runnable=N current=I slot=S
+ */
+void proc_stats_report(void)
+{
+    console_printf("[sched] procs live=%d runnable=%d current=%d slot=%d\n",
+                   proc_live_count(), proc_runnable_count(), g_current,
+                   (g_current >= 0) ? g_procs[g_current].sig_slot : -1);
 }

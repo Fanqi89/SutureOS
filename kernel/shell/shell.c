@@ -112,6 +112,9 @@ static int shell_guard_paths(const char *cmd, int argc, char **argv, int from)
     return 0;
 }
 
+/* W2: defined next to shell_cmd_systest below, declared here for the table. */
+int shell_cmd_schedstat(int argc, char **argv);
+
 static const struct shell_cmd g_commands[] = {
     {"help",    shell_cmd_help,    "Show this help message"},
     {"clear",   shell_cmd_clear,   "Clear the screen"},
@@ -162,6 +165,7 @@ static const struct shell_cmd g_commands[] = {
     {"date",    shell_cmd_date,    "Show the wall clock (CMOS RTC)"},
     {"uname",   shell_cmd_uname,   "System name: uname [-a]"},
     {"free",    shell_cmd_free,    "Memory usage"},
+    {"schedstat", shell_cmd_schedstat, "W2 scheduler counters (ticks/idle/switches/preempt)"},
     {"systest", shell_cmd_systest, "Self-test: stat/lseek/pipe/getpid/chdir/mkdir/rename/time"},
     {"pipetest",shell_cmd_pipetest,"Self-test: pipes (create/write/read/EOF/EPIPE)"},
     {"rtctest", shell_cmd_rtctest, "Self-test: CMOS RTC decoding (BCD/12h/leap/format)"},
@@ -1963,6 +1967,15 @@ int shell_cmd_free(int argc, char **argv) {
 }
 
 /* systest: acceptance for the whole new syscall batch. */
+/* schedstat: W2's scheduler counters (the contract asks for them to be
+ * readable from the serial console). Read-only, no side effects. */
+int shell_cmd_schedstat(int argc, char **argv) {
+    extern void sched_stats_report(void);
+    (void)argc; (void)argv;
+    sched_stats_report();
+    return 0;
+}
+
 int shell_cmd_systest(int argc, char **argv) {
     extern int syscalls2_selftest(void);
     (void)argc; (void)argv;

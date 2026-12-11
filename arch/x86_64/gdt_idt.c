@@ -335,3 +335,20 @@ void st_vim_gdt_idt_test(void)
 
     st_run("vimtuos_gdtidt", ok);
 }
+
+/* W2 seam: point the ring-0 stack a privilege switch (interrupt taken in
+ * CPL=3) lands on at the *current* task instead of the single static IRQ
+ * stack. kernel/syscall/process.c calls this from proc_switch_to() so a
+ * timer interrupt taken while a ring-3 process runs uses that process's own
+ * kernel stack; without it a switch inside the ISR would overwrite the
+ * shared stack and the next interrupt would destroy the parked frame.
+ * `rsp0` must be a 16-byte aligned kernel stack top. */
+void vim_tss_set_rsp0(uint64_t rsp0)
+{
+    g_tss.rsp0 = rsp0;
+}
+
+uint64_t vim_tss_get_rsp0(void)
+{
+    return g_tss.rsp0;
+}

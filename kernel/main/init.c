@@ -11,6 +11,7 @@
 #include "hpet.h"
 #include "time_source.h"
 #include "task.h"
+#include "sched_stats.h"
 #include "fbcon.h"
 
 volatile uint64_t g_tick_count = 0;
@@ -76,6 +77,12 @@ void kernel_timer_tick_c(void)
          * g_tick_count being a true 100 Hz). */
         g_tick_count++;
         g_need_resched = true;
+
+        /* W2: one pass of the scheduler tick hook per system tick. It counts
+         * idle ticks (the CPU was halted in a blocking wait) and offers the tick
+         * to the ring-3 preemption seam. It never switches stacks or tasks
+         * itself: see kernel/sched/sched_stats.c. */
+        sched_tick_hook();
 
         /* keep the BSP's own per-CPU jiffies live too, so `cpus` shows it */
         extern void smp_ap_timer_tick(uint32_t);

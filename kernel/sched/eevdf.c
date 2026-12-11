@@ -10,6 +10,7 @@
 #include <stitch/console.h>
 #include <stitch/selftest.h>
 #include "task.h"
+#include "sched_stats.h"
 #include "heap.h"
 
 unsigned int sysctl_sched_base_slice = 700000ULL; // 默认时间片长度 (ns)
@@ -426,6 +427,11 @@ static struct sched_task *g_current_task = NULL;
 
 void sched_eevdf_init(void) {
     eevdf_init();
+    /* W2: state the enlarged task table and where its stacks live, then prove
+     * the table can hold 40 tasks without disturbing the slots in use. */
+    console_printf("[sched] max_tasks=%d stack=heap\n", SCHED_MAX_TASKS);
+    sched_stats_init();
+    (void)sched_stress_task_table(40);
     console_puts("[eevdf] scheduler initialized\n");
 }
 

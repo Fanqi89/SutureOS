@@ -3,6 +3,7 @@
 
 #include <stitch/console.h>
 #include <stitch/string.h>
+#include "../sched/waitq.h"     /* W2: wake blocking readers on data/EOF */
 
 #define EINVAL_ 22
 #define EPIPE_  32
@@ -103,6 +104,9 @@ int unix_write_fd(int fd, const void *buf, uint32_t len)
         d->count++;
     }
     if (n == 0) return -EAGAIN_;
+    /* W2: bytes are now buffered - wake a reader sleeping in read()/poll().
+     * A broadcast is enough: sleepers re-check their own fd right after waking. */
+    waitq_wake(ipc_waitq());
     return (int)n;
 }
 
@@ -115,6 +119,8 @@ int unix_close_fd(int fd)
     if (g_pairs[slot].ends == 0) {
         memset(&g_pairs[slot], 0, sizeof(g_pairs[slot]));
     }
+    /* W2: a closed peer turns the other end readable (EOF), so wake sleepers. */
+    waitq_wake(ipc_waitq());
     return 0;
 }
 
