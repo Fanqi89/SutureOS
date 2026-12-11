@@ -110,9 +110,11 @@ static int safe_phase(void)
 
     outs("[memvma] phase 1: mmap / munmap / brk / mprotect\n");
 
-    r = (long)mmap((void *)0, MAP_SIZE, PROT_R | PROT_W,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (r < 0) return fail("mmap 64 MiB failed");
+    /* The ported libc returns (void*)0 for a failed mmap (it does not use
+     * MAP_FAILED), so a NULL here is the -ENOMEM answer. */
+    r = (long)(uintptr_t)mmap((void *)0, MAP_SIZE, PROT_R | PROT_W,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (r == 0) return fail("mmap 64 MiB failed");
     p = (unsigned char *)(uintptr_t)r;
     if ((unsigned long)p < U_MMAP_START || (unsigned long)p >= U_MMAP_MAX)
         return fail("mmap returned an address outside the mmap region");
@@ -133,9 +135,9 @@ static int safe_phase(void)
 
     /* A second 64 MiB mapping can only succeed if the first one really handed
      * its frames back to the PMM (the whole point of the VMA contract). */
-    r = (long)mmap((void *)0, MAP_SIZE, PROT_R | PROT_W,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (r < 0) return fail("remap after munmap failed: pages were not returned");
+    r = (long)(uintptr_t)mmap((void *)0, MAP_SIZE, PROT_R | PROT_W,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (r == 0) return fail("remap after munmap failed: pages were not returned");
     p = (unsigned char *)(uintptr_t)r;
     p[0] = 0x5A;
     p[MAP_SIZE - 4096] = 0xA5;
@@ -168,7 +170,7 @@ static int safe_phase(void)
     {
         unsigned long va = (unsigned long)mmap((void *)0, 8192, PROT_R | PROT_W,
                                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if ((long)va < 0) return fail("mprotect fixture mmap failed");
+        if (va == 0) return fail("mprotect fixture mmap failed");
         if (sys_mprotect((void *)(uintptr_t)va, 8192, PROT_R) != 0)
             return fail("mprotect to PROT_READ failed");
         if (sys_mprotect((void *)(uintptr_t)va, 8192, PROT_R | PROT_W | PROT_X) == 0)
@@ -180,8 +182,8 @@ static int safe_phase(void)
     }
 
     /* an oversized mapping must be refused, not silently truncated */
-    if ((long)mmap((void *)0, 0x30000000UL, PROT_R | PROT_W,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) >= 0)
+    if ((unsigned long)(uintptr_t)mmap((void *)0, 0x30000000UL, PROT_R | PROT_W,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != 0)
         return fail("a 768 MiB mapping was accepted in a 512 MiB region");
     outs("[memvma] oversize mmap refused (mmap region is 512 MiB)\n");
 

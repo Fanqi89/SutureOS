@@ -83,13 +83,24 @@ static int frame_add(uint64_t pa)
     return -1;
 }
 
+/* One more owner of `pa`. A frame that is not in the table yet has exactly one
+ * owner already (it was allocated for a single address space), so the first
+ * reference turns it into a 2-owner entry - not a 1-owner one. Returns 0 or -1
+ * when the table is full (the caller then fails the fork instead of losing
+ * track of a frame). */
 static int frame_ref(uint64_t pa)
 {
     frame_ref_t *f;
     pa &= PTE_ADDR_MASK;
     if (pa == 0) return -1;
     f = frame_find(pa);
-    if (f == NULL) return frame_add(pa);
+    if (f == NULL) {
+        if (frame_add(pa) != 0) return -1;
+        f = frame_find(pa);
+        if (f == NULL) return -1;
+        f->refs = 2;                        /* the existing owner + this one */
+        return 0;
+    }
     f->refs++;
     return 0;
 }
