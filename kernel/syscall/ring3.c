@@ -435,6 +435,11 @@ extern const uint8_t _binary_memvma_bin_size[];
 extern const uint8_t _binary_desktop_bin_start[];
 extern const uint8_t _binary_desktop_bin_end[];
 extern const uint8_t _binary_desktop_bin_size[];
+/* W3 fixtures: /dev/fb0 pixel probe and /dev/input/event0 event probe. */
+extern const uint8_t _binary_fbtest_bin_start[];
+extern const uint8_t _binary_fbtest_bin_size[];
+extern const uint8_t _binary_evtest_bin_start[];
+extern const uint8_t _binary_evtest_bin_size[];
 
 typedef struct {
     const char *name;
@@ -472,6 +477,8 @@ static const user_program_t g_programs[] = {
     { "memvma4", _binary_memvma_bin_start, _binary_memvma_bin_size },
     /* M2 seed: ring-3 desktop frame (Lead's user/apps/desktop.c). */
     { "desktop", _binary_desktop_bin_start, _binary_desktop_bin_size },
+    { "fbtest", _binary_fbtest_bin_start, _binary_fbtest_bin_size },
+    { "evtest", _binary_evtest_bin_start, _binary_evtest_bin_size },
 };
 
 /* Argument line for the variant entries (NULL = no argv frame). */

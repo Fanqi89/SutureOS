@@ -38,7 +38,10 @@ int dev_io_write(int fd, const void *buf, uint64_t len);
 /* close(2): 0 or -errno. */
 int dev_io_close(int fd);
 
-/* ioctl(2): 0 or -errno; -ENOTTY means "device does not know this request". */
+/* ioctl(2): 0 = success, -errno on failure, -ENOTTY = this device does not
+ * implement the request. (Unlike the other hooks, ioctl has no "not handled"
+ * value: the generic path only calls it for a device fd it already owns, and
+ * the caller maps a negative return straight to the user.) */
 int dev_io_ioctl(int fd, uint64_t request, uint64_t arg);
 
 /* poll(2): a UNIX_POLL* bit mask (see kernel/ipc/unix_socket.h). */
