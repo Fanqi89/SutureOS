@@ -1398,24 +1398,59 @@ int fatfs_read(fatfs_file_t *f, uint32_t off, void *buf, uint32_t len) {
     uint32_t done = 0;
     uint32_t cl_idx = off / cb;
     uint32_t cl_off = off % cb;
+    uint32_t nclusters = (f->size + cb - 1) / cb;
+    uint32_t cl = 0;
+    int have_cl = 0;
     uint8_t *dst = buf;
 
     while (done < len) {
-        if (f->first_cluster >= FAT32_EOC) break;
-        uint32_t cl;
-        int r = chain_locate(f->first_cluster, cl_idx, s, &cl);
-        if (r != FATFS_OK) break;
+        if (f->first_cluster >= FAT32_EOC || cl_idx >= nclusters) break;
+        if (!have_cl) {
+            int r;
+            /* Sequential reads use the file's chain cursor: step one cluster
+             * forward instead of re-walking the FAT from the head for every
+             * 512-byte chunk (that was O(clusters^2) - a 1 MiB file on this
+             * 512-byte-cluster volume needed ~4.2M sector reads). A backward
+             * seek invalidates the cursor and re-walks. */
+            if (f->walk_cluster != 0 && f->walk_index <= cl_idx) {
+                cl = f->walk_cluster;
+                while (f->walk_index < cl_idx) {
+                    r = fat_get(cl, s, &cl);
+                    if (r != FATFS_OK) break;
+                    f->walk_index++;
+                }
+                if (f->walk_index != cl_idx) break;
+            } else {
+                r = chain_locate(f->first_cluster, cl_idx, s, &cl);
+                if (r != FATFS_OK) break;
+                f->walk_index = cl_idx;
+            }
+            f->walk_cluster = cl;
+            have_cl = 1;
+        }
 
         uint32_t lba = cluster_lba(cl) + (cl_off / 512);
         uint32_t sec_off = cl_off % 512;
-        r = sec_read(lba, s);
+        int r = sec_read(lba, s);
         if (r != FATFS_OK) break;
         uint32_t chunk = 512 - sec_off;
         if (chunk > len - done) chunk = len - done;
         memcpy(dst + done, s + sec_off, chunk);
         done += chunk;
         cl_off += chunk;
-        if (cl_off >= cb) { cl_off = 0; cl_idx++; }
+        if (cl_off >= cb) {
+            cl_off = 0;
+            cl_idx++;
+            have_cl = 0;
+            if (cl_idx < nclusters) {
+                uint32_t next;
+                r = fat_get(cl, s, &next);
+                if (r != FATFS_OK) break;
+                if (next >= FAT32_EOC) break;
+                cl = next;
+                have_cl = 1;
+            }
+        }
     }
     lemis_heap_free(s);
     return (int)done;

@@ -1,4 +1,4 @@
-﻿/* SutureOS: ring-3 bring-up. See ring3.h for the design notes. */
+/* SutureOS: ring-3 bring-up. See ring3.h for the design notes. */
 #include "ring3.h"
 
 #include <stitch/console.h>
@@ -394,9 +394,25 @@ int user_run_disk_elf(const char *path)
 
     file = (uint8_t *)vfs_read_file(path, &len);
     if (file == NULL || len < 64) {
-        console_printf("[bigelf] %s: cannot read the file\n", path);
-        if (file != NULL) lemis_heap_free(file);
-        return -1;
+        /* The kernel's FAT32 system volume is mounted at /mnt/fat, so a fixture
+         * path like /system/bin/hello resolves through the mount point. Retry
+         * once with the mount point prefixed (and say so), instead of making the
+         * caller guess the mount layout. */
+        if (path[0] == '/' && strncmp(path, "/mnt/", 5) != 0) {
+            char alt[192];
+            const size_t plen = strlen(path);
+            if (plen + 9 < sizeof(alt)) {
+                memcpy(alt, "/mnt/fat", 8);
+                memcpy(alt + 8, path, plen + 1);
+                console_printf("[bigelf] %s: retrying as %s\n", path, alt);
+                file = (uint8_t *)vfs_read_file(alt, &len);
+            }
+        }
+        if (file == NULL || len < 64) {
+            if (file != NULL) lemis_heap_free(file);
+            console_printf("[bigelf] %s: cannot read the file\n", path);
+            return -1;
+        }
     }
     if (elf_read_image(file, len, &entry, segs, &nseg, &end) != 0) {
         console_printf("[bigelf] %s: not a static ELF64 executable inside "
