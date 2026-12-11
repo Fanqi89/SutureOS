@@ -429,6 +429,12 @@ extern const uint8_t _binary_wltwo_bin_size[];
 extern const uint8_t _binary_memvma_bin_start[];
 extern const uint8_t _binary_memvma_bin_end[];
 extern const uint8_t _binary_memvma_bin_size[];
+/* M2 seed (Lead): user/apps/desktop.c - the ring-3 desktop frame. It needs the
+ * W3 /dev/fb0 + /dev/input/event0 front doors and int 0x80 17..21; registering
+ * the blob here is the only kernel-side work (`run desktop`). */
+extern const uint8_t _binary_desktop_bin_start[];
+extern const uint8_t _binary_desktop_bin_end[];
+extern const uint8_t _binary_desktop_bin_size[];
 
 typedef struct {
     const char *name;
@@ -464,6 +470,8 @@ static const user_program_t g_programs[] = {
     { "memvma2", _binary_memvma_bin_start, _binary_memvma_bin_size },
     { "memvma3", _binary_memvma_bin_start, _binary_memvma_bin_size },
     { "memvma4", _binary_memvma_bin_start, _binary_memvma_bin_size },
+    /* M2 seed: ring-3 desktop frame (Lead's user/apps/desktop.c). */
+    { "desktop", _binary_desktop_bin_start, _binary_desktop_bin_size },
 };
 
 /* Argument line for the variant entries (NULL = no argv frame). */
@@ -747,7 +755,7 @@ const char *user_builtin_list(void)
 {
     return "hello probe shell sigtest forktest "
            "rls rcat rcp rmv rrm rmkdir rtouch rdf "
-           "wlprobe wlclient wltwo memvma memvma2 memvma3 memvma4";
+           "wlprobe wlclient wltwo memvma memvma2 memvma3 memvma4 desktop";
 }
 
 /* ---------------- acceptance ---------------- */
