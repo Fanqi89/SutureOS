@@ -475,6 +475,12 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
                 extern int syscall_unix_register(void);
                 const int un = syscall_unix_register();
                 console_printf("[syscall] AF_UNIX socketpair + poll + memfd + SCM_RIGHTS registered (%d)\n", un);
+                /* /dev/fb0 + /dev/input/event0 front doors (weak stubs until W3
+                 * lands its strong definitions, so this call is a no-op today). */
+                {
+                    extern void dev_io_init(void);
+                    dev_io_init();
+                }
             }
             (void)rtc_selftest();
         }
