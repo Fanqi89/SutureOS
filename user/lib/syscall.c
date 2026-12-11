@@ -125,7 +125,7 @@ void _exit(int code) {
 
 /* ---------------- Linux 兼容路径（自有 ABI 没有的号） ---------------- */
 off_t lseek(int fd, off_t off, int whence) {
-    const long r = __v64_syscall(V64_LX_LSEEK, (long)fd, (long)off, (long)whence, 0, 0);
+    const long r = __v64_int80(V64_NR_LSEEK, (long)fd, (long)off, (long)whence, 0);
     return (r < 0) ? (off_t)v64_errno_lx(r) : (off_t)r;
 }
 
@@ -137,7 +137,7 @@ int stat(const char* path, struct stat* st) {
 
 int fstat(int fd, struct stat* st) {
     if (!st) { errno = EFAULT; return -1; }
-    const long r = __v64_syscall(V64_LX_FSTAT, (long)fd, (long)(uintptr_t)st, 0, 0, 0);
+    const long r = __v64_int80(V64_NR_FSTAT, (long)fd, (long)(uintptr_t)st, 0, 0);
     return (r < 0) ? v64_errno_lx(r) : 0;
 }
 
@@ -267,16 +267,45 @@ int getppid(void) {
 }
 /* ---- ★ A4-5：mmap（9）—— 编辑器用它拿大块文本缓冲（1 MiB 文件不能用 4KB 的堆）---- */
 void* mmap(void* addr, size_t len, int prot, int flags, int fd, long off) {
-    (void)off;      /* 本内核的 mmap 是"每进程 bump 分配器"：没有文件后端，fd/off 忽略（如实） */
-    /* Linux x86_64 的 mmap：rax=9, rdi=addr, rsi=len, rdx=prot, r10=flags, r8=fd, r9=off
-     * 内核只认 len/prot/flags（arch 无关分派：lx64_mmap_disp64(a2,a4,a1)），fd/off 忽略并如实注明。 */
-    const long r = __v64_syscall(9, (long)(uintptr_t)addr, (long)len, (long)prot, (long)flags, (long)fd);
-    return (r < 0) ? (void*)0 : (void*)(uintptr_t)r;
+    /* Own ABI 18: (fd, len, prot). The kernel implements exactly two mappings -
+     * anonymous private (fd < 0) and a device fd's MAP_SHARED (the /dev/fb0
+     * route); anything else comes back negative and is reported as errno, never
+     * faked. addr/off stay in the signature for POSIX callers: this kernel does
+     * not choose addresses and has no file offset to apply. */
+    long map_fd;
+    (void)addr;
+    (void)off;
+    if (flags & V64_MAP_ANONYMOUS) {
+        map_fd = -1;
+    } else if (fd >= 0 && (flags & V64_MAP_SHARED)) {
+        map_fd = (long)fd;
+    } else if (fd >= 0) {
+        errno = EINVAL;                 /* no file-private mmap in this kernel */
+        return (void*)0;
+    } else {
+        map_fd = -1;
+    }
+    {
+        const long r = __v64_int80(V64_NR_MMAP, map_fd, (long)len, (long)prot, 0);
+        return (r < 0) ? (void*)0 : (void*)(uintptr_t)r;
+    }
 }
 /* ---- 终端 ioctl（16）：编辑器进入/退出 raw 模式用 TCGETS/TCSETS ---- */
 int ioctl(int fd, unsigned long req, void* arg) {
-    const long r = __v64_syscall(16, (long)fd, (long)req, (long)(uintptr_t)arg, 0, 0);
+    /* Own ABI 17, forwarded by kernel/syscall/int80.c to Linux ioctl(16): the
+     * device front doors (/dev/fb0 FBIO*, /dev/input/event0 EVIOC*) are asked
+     * first, then the tty surface, and an unknown request is honestly -ENOTTY. */
+    const long r = __v64_int80(V64_NR_IOCTL, (long)fd, (long)req,
+                               (long)(uintptr_t)arg, 0);
     return (r < 0) ? v64_errno_lx(r) : 0;
+}
+
+/* poll(2) over own ABI 19: struct pollfd is the Linux 8-byte layout above. */
+int poll(struct pollfd* fds, unsigned long nfds, int timeout_ms) {
+    if (fds == 0 && nfds != 0) { errno = EFAULT; return -1; }
+    const long r = __v64_int80(V64_NR_POLL, (long)(uintptr_t)fds, (long)nfds,
+                               (long)timeout_ms, 0);
+    return (r < 0) ? v64_errno_lx(r) : (int)r;
 }
 
 /* ==================== W4: the rest of the Linux syscall surface ====================

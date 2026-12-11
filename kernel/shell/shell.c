@@ -171,6 +171,7 @@ static const struct shell_cmd g_commands[] = {
     {"shmtest",shell_cmd_shmtest,"Self-test: memfd + MAP_SHARED (Wayland prereq)"},
     {"fdpass",shell_cmd_fdpass,"Self-test: SCM_RIGHTS fd passing over AF_UNIX (Wayland prereq)"},
     {"run",     shell_cmd_run,     "Run a built-in ring-3 user program: run <name>"},
+    {"runbig",  shell_cmd_runbig,  "Run a static ELF from the disk: runbig <path>"},
     {"ushell",  shell_cmd_ushell,  "Enter the ring-3 user shell (exit comes back here)"},
     {"mount",   shell_cmd_mount,   "Mount filesystem"},
     {"install", shell_cmd_install, "Install SutureOS onto a hard disk (terminal wizard)"},
@@ -2016,6 +2017,25 @@ int shell_cmd_run(int argc, char **argv) {
         return 1;
     }
     shell_printf("run: %s exited with %d\n", argv[1], (int64_t)rc);
+    return 0;
+}
+
+/* v0.73 (W5): run a static ELF that lives on a filesystem. The kernel side
+ * (kernel/syscall/loader.c: user_run_disk_elf) maps the PT_LOAD segments onto
+ * the process VMA space, so a program is no longer limited to the 32 KiB
+ * built-in blob window. Paths are plain VFS paths. */
+int shell_cmd_runbig(int argc, char **argv) {
+    extern int user_run_disk_elf(const char *path);
+    if (argc < 2) {
+        shell_puts("usage: runbig <path-to-static-elf>\n");
+        return 1;
+    }
+    const int rc = user_run_disk_elf(argv[1]);
+    if (rc < 0) {
+        shell_printf("runbig: %s: cannot load/execute (%d)\n", argv[1], (int64_t)rc);
+        return 1;
+    }
+    shell_printf("runbig: %s exited with %d\n", argv[1], (int64_t)rc);
     return 0;
 }
 

@@ -77,10 +77,10 @@ bring-up crash).
 ```
 py -3 tools/musl/build_musl_win.py
   [musl] sources  : 1375 C/asm files
-  [musl] libc.a   : build/musl/lib/libc.a (2,391,046 bytes, 1375 members)
+  [musl] libc.a   : build/musl/lib/libc.a (2,337,402 bytes, 1345 members)
 
 py -3 tools/musl/link_probe.py
-  [musl] shim: 28,425 bytes (limit 32,768) -> FITS
+  [musl] shim: 27,913 bytes (limit 32,768) -> FITS
 ```
 
 The loader budget is the hard number here: `kernel/syscall/userspace.h`'s
@@ -131,3 +131,43 @@ py -3 scripts/libc_acceptance.py         # QEMU: run muslhello / musltest / hell
 The two `build/w4_temp_*.py` hooks exist because `scripts/build.py` and
 `kernel/syscall/ring3.c` are outside W4's file ownership; both files say what the
 permanent one-line integration is.
+
+## Update after the first green ring-3 run (2026-12-11)
+
+musl runs. Evidence from one QEMU boot (`run muslhello`, serial log kept in the
+acceptance output):
+
+```
+[user] running 'muslhello': va=0x40000000 len=28345 stack=0x4000fff0 pml4=0x3552000
+[musl] stage1 write ok
+[musl] stage2 malloc ok
+[musl] stage3 memset ok
+[musl] hello printf n=7 strlen=64 first=A
+[musl] stage4 printf done
+[musl] stage5 free ok
+```
+
+So musl's startup (TLS via arch_prctl + mmap), its mallocng allocator, its
+vfprintf/stdio buffering (which flushes through writev) and exit_group all work on
+this kernel. The `syscall` instruction entry is what musl uses and it is fine from
+ring 3 - **no int 0x80 fallback was needed**; the historical v0.11 note about
+`%gs:8` applied to execve's address-space switch, not to ordinary syscalls.
+
+Two defects this port found and fixed on the way (both in W4's files):
+1. `user/lib/musl_crt0.S` first pointed the default `argv` at the *string* instead
+   of at an argv array -> musl read 'user64' as a pointer and #PF'd at
+   CR2=0x343672657375. Fixed; the array and the string are separate now.
+2. `build_musl_win.py` replaced generic sources by *file* name, so both
+   `src/thread/__set_thread_area.c` (generic, calls the i386 `set_thread_area(205)`)
+   and `src/thread/x86_64/__set_thread_area.s` got archived; the linker picked the
+   generic one -> `[syscall] bad nr=205` + #GP. Replacement is by *object* name now
+   (that is musl's `REPLACED_OBJS` rule), which also brought the archive to 1345
+   members - the same count the reference VimtuOS port reports.
+
+Also found, NOT fixed (not W4's file): `socketpair(53)` hands the same task fd back
+for both ends (`fds=3,3`), so AF_UNIX readiness cannot be observed in user space at
+all yet; the epoll fixture therefore asserts the layer over a regular-file
+descriptor and prints the socketpair case as a diagnostic. Reported to the Lead.
+
+Measured with the corrected archive: `muslhello` blob = **28,345 bytes** of the
+32,768-byte window (see "What is NOT done" - the window is the real ceiling).

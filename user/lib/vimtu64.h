@@ -19,9 +19,51 @@
 #define V64_NR_OPEN        6   /* open(path) 只读        -> fd / -1 */
 #define V64_NR_READ        7   /* read(fd, buf, len)     -> 已读字节数 / -1 */
 #define V64_NR_CLOSE       8   /* close(fd)              -> 0 / -1 */
+
+/* ---- Vimtu64 own-ABI bridge numbers (kernel/syscall/int80.c, added for the
+ * userland fb/input front doors). They forward to the Linux syscall path and take
+ * THREE arguments each - the int 0x80 frame does not preserve r10, so a fourth
+ * argument cannot be passed. Prefer them in the wrappers below; the plain Linux
+ * `syscall` instruction still works too. ---- */
+#define V64_NR_IOCTL      17   /* ioctl(fd, request, arg)               -> 0 / -errno */
+#define V64_NR_MMAP       18   /* mmap(fd, len, prot); fd<0 = anonymous -> vaddr / -errno */
+#define V64_NR_POLL       19   /* poll(struct pollfd*, nfds, timeout_ms) -> ready / -errno */
+#define V64_NR_LSEEK      20   /* lseek(fd, offset, whence)             -> offset / -errno */
+#define V64_NR_FSTAT      21   /* fstat(fd, struct stat*)               -> 0 / -errno */
+
+/* mmap() prot/flags as V64_NR_MMAP understands them. Anything else is refused with
+ * -EINVAL by the kernel: it only has anonymous private memory and a device
+ * MAP_SHARED (the /dev/fb0 route), not a general file-backed mmap. */
+#define V64_PROT_NONE     0
+#define V64_PROT_READ     1
+#define V64_PROT_WRITE    2
+#define V64_MAP_SHARED    0x01
+#define V64_MAP_PRIVATE   0x02
+#define V64_MAP_ANONYMOUS 0x20
+
+/* Linux-layout pollfd: 8 bytes, exactly what V64_NR_POLL and the kernel's
+ * struct pollfd_abi use (kernel/syscall/syscalls.c). */
+struct pollfd {
+    int fd;
+    short int events;
+    short int revents;
+};
+
+#define POLLIN   0x001
+#define POLLOUT  0x004
+#define POLLERR  0x008
+#define POLLHUP  0x010
 /* 保留号段 0x40..0x45：以下 6 个功能内核尚未实现，调用会返回 -ENOSYS。
  * 注意不要再用 9/10/11：内核 int80.c 把 9 用作 execve（历史号段冲突）。 */
 #define V64_NR_FB_MAP      0x40   /* fb_map(&va, &info)     -> 0 / -1..-4（A1） */
+
+/* NOTE (W4): the 0x40.. block below is the VimtuOS legacy ABI for a private
+ * framebuffer/input/shared-memory interface. SutureOS deliberately does NOT
+ * implement it - the project chose the Linux-style front doors instead
+ * (/dev/fb0 + /dev/input/event0, docs/kernel-userland-split.md �4.2/�4.3), and
+ * these numbers answer -ENOSYS. Use open("/dev/fb0") + mmap + ioctl and
+ * poll()/read() on "/dev/input/event0" - i.e. the 17..21 numbers above.
+ * Kept only so VimtuOS-derived sources still compile. */
 #define V64_NR_FB_FLIP     0x41  /* fb_flip(x, y, w, h)    -> 0 = 已提交(含夹取) / 1 = 完全越界被拒 */
 #define V64_NR_FB_PRESENT  0x42  /* fb_present()           -> 0/负 */
 /* ---- ★ A5 前置：用户态输入事件投递 + 共享内存缓冲（内核侧定义见 kernel/input64.h 与

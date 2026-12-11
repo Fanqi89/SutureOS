@@ -51,6 +51,7 @@ static inline long v64(long nr, long a, long b, long c)
 }
 
 extern int open(const char *path, int flags, ...);
+extern int close(int fd);
 
 /* --------------------------------------------------------------- fbdev --- */
 #define FBIOGET_VSCREENINFO 0x4600
@@ -412,7 +413,9 @@ int main(void)
     printf("[desktop] cursor %d,%d\n", mx, my);
 
     int keys = 0, moves = 0;
-    for (int iter = 0; iter < 20000; iter++) {
+    /* Bounded loop: the gate sends ESC within a few seconds; 4000 x 20 ms is
+     * a generous ceiling that still returns the shell if nobody types. */
+    for (int iter = 0; iter < 4000; iter++) {
         struct pollfd_user p;
         p.fd = evfd;
         p.events = POLLIN;
@@ -427,6 +430,9 @@ int main(void)
                 printf("[desktop] RESULT PASS\n");
                 printf("[desktop] exit on ESC\n");
                 cursor_restore();
+                /* Closing fb0 gives the console back to the kernel terminal. */
+                if (evfd >= 0) close(evfd);
+                close(fbfd);
                 return 0;
             }
             if (ev.type == EV_KEY) keys++;
@@ -446,5 +452,7 @@ int main(void)
         }
     }
     printf("[desktop] iteration cap reached (keys=%d moves=%d)\n", keys, moves);
+    if (evfd >= 0) close(evfd);
+    close(fbfd);
     return 0;
 }

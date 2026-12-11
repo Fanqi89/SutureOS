@@ -220,6 +220,80 @@ def main():
         shutil.copy2(str(tdir / "prog.bin.o"), str(eobj))
         user_embed_objs.append(str(eobj))
 
+
+    # ---- W4 TEMPORARY musl hook (see build/w4_temp_musl_build.py) ------------
+    # Links every source under user/apps/musl/ against the vendored musl 1.2.5
+    # static libc instead of the small libc. The shim user/lib/musl_crt0.S builds
+    # the Linux-style initial stack (argc/argv/envp/auxv) the blob loader does not.
+    musl_apps = sorted((ROOT / "user" / "apps" / "musl").glob("*.c"))
+    musl_crt0_obj = None
+    musl_libc = ROOT / "build" / "musl" / "lib" / "libc.a"
+    MUSL = ROOT / "tools" / "musl" / "src"
+    MUSL_GEN = ROOT / "build" / "musl" / "gen"
+    if musl_apps:
+        if not musl_libc.exists():
+            print("musl apps requested but build/musl/lib/libc.a is missing "
+                  "(run tools/musl/build_musl_win.py)")
+            return 1
+        musl_cflags = ["--target=x86_64-unknown-none-elf", "-nostdinc",
+                       "-ffreestanding", "-nostdlib", "-fno-builtin",
+                       "-mcmodel=large", "-fno-pic", "-fno-pie",
+                       "-fno-stack-protector", "-mno-red-zone", "-Os", "-std=c99",
+                       "-D_XOPEN_SOURCE=700",
+                       "-I" + str(MUSL / "arch" / "x86_64"),
+                       "-I" + str(MUSL / "arch" / "generic"),
+                       "-I" + str(MUSL_GEN / "src" / "internal"),
+                       "-I" + str(MUSL / "src" / "include"),
+                       "-I" + str(MUSL / "src" / "internal"),
+                       "-I" + str(MUSL_GEN / "include"),
+                       "-I" + str(MUSL / "include")]
+        musl_crt0_obj = OBJ / "musl_crt0.o"
+        r = subprocess.run([str(CC), "-c"] + musl_cflags + [
+                               "-o", str(musl_crt0_obj),
+                               str(ROOT / "user" / "lib" / "musl_crt0.S")])
+        if r.returncode != 0:
+            print("musl_crt0.S failed to compile")
+            return 1
+        for app in musl_apps:
+            name = app.stem
+            aobj = OBJ / f"userapp_musl_{name}.o"
+            r = subprocess.run([str(CC), "-c"] + musl_cflags + ["-o", str(aobj), str(app)])
+            if r.returncode != 0:
+                print(f"musl user program failed to compile: {name}")
+                return 1
+            elf = BUILD / f"user_{name}.elf"
+            binf = BUILD / f"user_{name}.bin"
+            r = subprocess.run([str(LD), "-T", str(render), "--gc-sections",
+                                "-o", str(elf), str(musl_crt0_obj), str(aobj),
+                                str(musl_libc)])
+            if r.returncode != 0:
+                print(f"musl user program failed to link: {name}")
+                return 1
+            r = subprocess.run([str(OBJCOPY), "-O", "binary", str(elf), str(binf)])
+            if r.returncode != 0:
+                print(f"musl user program blob extraction failed: {name}")
+                return 1
+            size = binf.stat().st_size
+            print(f"ring-3 musl program '{name}': {size} bytes (limit 32768)")
+            if size > 8 * 4096:
+                print(f"musl program '{name}' does not fit the 8-page load window")
+                return 1
+            shutil.copy2(str(binf), str(tdir / "prog.bin"))
+            eobj = OBJ / f"userblob_{name}.o"
+            r = subprocess.run([str(OBJCOPY), "-I", "binary", "-O", "elf64-x86-64",
+                                "-B", "i386:x86-64",
+                                "--rename-section", ".data=.rodata,alloc,load,readonly,data,contents",
+                                "--redefine-sym", f"_binary_prog_bin_start=_binary_{name}_bin_start",
+                                "--redefine-sym", f"_binary_prog_bin_end=_binary_{name}_bin_end",
+                                "--redefine-sym", f"_binary_prog_bin_size=_binary_{name}_bin_size",
+                                "prog.bin", "prog.bin.o"], cwd=str(tdir))
+            if r.returncode != 0:
+                print(f"objcopy failed for musl user program: {name}")
+                return 1
+            shutil.copy2(str(tdir / "prog.bin.o"), str(eobj))
+            user_embed_objs.append(str(eobj))
+    # ---- end W4 TEMPORARY musl hook -----------------------------------------
+
     # ---- logo assets ---------------------------------------------------------
     # The kernel never decodes PNG at runtime. `logo/` is the source of truth and
     # scripts/mklogo_assets.py turns the 24/48/1536 steps of the ladder into the C

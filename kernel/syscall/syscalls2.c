@@ -903,6 +903,20 @@ uint64_t syscalls2_clock_resolution_ns(void)
     return 10000000ull;
 }
 
+/* Now-nanoseconds for one clock id, usable from kernel code: clock_nanosleep's
+ * TIMER_ABSTIME path needs it without round-tripping through the syscall. A
+ * syscall would validate its timespec pointer against the *user* address space and
+ * correctly reject a kernel stack address - which is exactly how W4's first
+ * clock_nanosleep/clock_getres attempt failed ("[el0] bad ptr"). */
+uint64_t syscalls2_clock_now_ns(uint64_t clk_id)
+{
+    const uint64_t ns = time_source_now_ns();
+    if (clk_id == 0) {
+        return (uint64_t)rtc_now_epoch() * 1000000000ull + (ns % 1000000000ull);
+    }
+    return ns;
+}
+
 /* clock_gettime is registered by syscalls.c today and returned a hardcoded value;
  * syscalls2 re-registers it with the real clock. */
 static uint64_t sys2_clock_gettime(uint64_t clk_id, uint64_t tp_va, uint64_t a3,

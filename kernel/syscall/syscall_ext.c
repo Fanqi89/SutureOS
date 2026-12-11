@@ -421,14 +421,14 @@ static uint64_t sys_ext_epoll_wait(uint64_t epfd, uint64_t events_va,
 }
 
 /* ===================== clock_getres / clock_nanosleep ====================
- * The only clock source is the 100 Hz scheduler tick, so the reported resolution
- * is 10 ms for every clock id this kernel serves. That is the truth, not an
- * idealised 1 ns. */
+ * The kernel's clock is the time source registered in kernel/time/time_source.c
+ * (HPET at 100 MHz when the firmware has one, otherwise the 100 Hz tick). Both
+ * handlers ask syscalls2.c for the value/resolution so they cannot disagree with
+ * clock_gettime(2). */
 
-/* Resolution of the clock the kernel actually reads (10 ns with a 100 MHz HPET,
- * 10 ms with only the tick). Exported by syscalls2.c next to the clock itself so
- * clock_gettime and clock_getres can never disagree. */
+/* Exported by syscalls2.c next to the clock itself. */
 extern uint64_t syscalls2_clock_resolution_ns(void);
+extern uint64_t syscalls2_clock_now_ns(uint64_t clk_id);
 
 static uint64_t sys_ext_clock_getres(uint64_t clock_id, uint64_t res_va,
                                      uint64_t a3, uint64_t a4, uint64_t a5,
@@ -456,7 +456,7 @@ static uint64_t sys_ext_clock_nanosleep(uint64_t clock_id, uint64_t flags,
                                         uint64_t a5, uint64_t a6)
 {
     const sys_ext_timespec_t *req = (const sys_ext_timespec_t *)(uintptr_t)req_va;
-    sys_ext_timespec_t now, rel;
+    sys_ext_timespec_t rel;
     int64_t want, cur, delta;
     (void)a5; (void)a6;
 
@@ -469,14 +469,14 @@ static uint64_t sys_ext_clock_nanosleep(uint64_t clock_id, uint64_t flags,
 
     if ((flags & TIMER_ABSTIME_) != 0) {
         /* Convert the absolute deadline into the relative sleep the tick-based
-         * nanosleep implements. A deadline already in the past sleeps 0, which
-         * is what Linux does (it returns immediately). */
-        if ((int64_t)call(SYS_CLOCK_GETTIME, clock_id,
-                          (uint64_t)(uintptr_t)&now, 0, 0, 0, 0) < 0) {
-            return err_rc(EINVAL);
-        }
+         * nanosleep implements. A deadline already in the past sleeps 0, which is
+         * what Linux does (it returns immediately). The "now" value comes from
+         * syscalls2.c directly instead of a CLOCK_GETTIME syscall: a syscall would
+         * validate its timespec pointer as a user pointer and reject this kernel
+         * stack buffer (W4's first attempt failed exactly there). */
+        if (clock_id != 0 && clock_id != 1 && clock_id < 4) return err_rc(EINVAL);
         want = req->sec * 1000000000 + req->nsec;
-        cur = now.sec * 1000000000 + now.nsec;
+        cur = (int64_t)syscalls2_clock_now_ns(clock_id);
         delta = want - cur;
         if (delta <= 0) return 0;
         rel.sec = delta / 1000000000;

@@ -38,7 +38,11 @@ _start:
 
 .Ldefaults:
     movq    $1, %r12
-    leaq    musl_arg0(%rip), %r13
+    /* argv must be a pointer to an ARRAY of char* ("user64", NULL) - pointing it at
+     * the string itself makes musl load the characters 'u','s','e','r','6','4' as
+     * a char* and fault at CR2=0x343672657375. That exact fault was the first musl
+     * ring-3 run on this kernel: keep the array and the string separate. */
+    leaq    musl_argv(%rip), %r13
 
 .Lbuild:
     /* ---- new stack: 16-aligned, 640 bytes below the old one ------------------- */
@@ -138,6 +142,13 @@ _start:
     .section .rodata
 musl_arg0:
     .asciz  "user64"
+/* The argv ARRAY the kernel frame normally provides: one pointer plus the NULL
+ * terminator. musl's __libc_start_main does argv+argc+1 to find envp, so this must
+ * be an array of pointers, never the string itself. */
+    .balign 8
+musl_argv:
+    .quad   musl_arg0
+    .quad   0
 /* Fixed 16 bytes: this kernel has no entropy source wired into the blob loader,
  * and a fixed seed is more honest than pretending to be random. */
     .balign 16

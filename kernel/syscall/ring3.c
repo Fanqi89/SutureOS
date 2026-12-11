@@ -546,6 +546,14 @@ extern const uint8_t _binary_wlclient_bin_size[];
  * It opens two connections, publishes two differently sized/scaled surfaces,
  * uses wl_region + wl_subcompositor, and collects live wl_keyboard/wl_pointer
  * events; `run wltwo` is the acceptance. */
+/* W4 fixtures (temporary local hook, see build/w4_temp_ring3.py) */
+extern const uint8_t _binary_musltest_bin_start[];
+extern const uint8_t _binary_musltest_bin_end[];
+extern const uint8_t _binary_musltest_bin_size[];
+extern const uint8_t _binary_muslhello_bin_start[];
+extern const uint8_t _binary_muslhello_bin_end[];
+extern const uint8_t _binary_muslhello_bin_size[];
+
 extern const uint8_t _binary_wltwo_bin_start[];
 extern const uint8_t _binary_wltwo_bin_end[];
 extern const uint8_t _binary_wltwo_bin_size[];
@@ -606,6 +614,8 @@ static const user_program_t g_programs[] = {
     { "desktop", _binary_desktop_bin_start, _binary_desktop_bin_size },
     { "fbtest", _binary_fbtest_bin_start, _binary_fbtest_bin_size },
     { "evtest", _binary_evtest_bin_start, _binary_evtest_bin_size },
+    { "musltest", _binary_musltest_bin_start, _binary_musltest_bin_size },
+    { "muslhello", _binary_muslhello_bin_start, _binary_muslhello_bin_size },
 };
 
 /* Argument line for the variant entries (NULL = no argv frame). */

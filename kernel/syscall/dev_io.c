@@ -22,6 +22,10 @@
  */
 #include "dev_io.h"
 
+/* kernel/term/term.c: 0 = stop drawing the terminal into the framebuffer.
+ * The ring-0 GUI and wl_view both use it before taking the screen over. */
+extern void console_screen_enable(int on);
+
 #include <stitch/console.h>
 #include <stitch/string.h>
 
@@ -173,7 +177,10 @@ int dev_io_open(const char *path, uint64_t flags)
             d->flags = flags;
             d->nonblock = (flags & 0x800u) != 0;      /* O_NONBLOCK */
             g_open_count++;
-            console_printf("[dev] /dev/fb0 opened fd=%d mode=%s (single holder, %s)\n",
+            /* The screen now belongs to user space: stop the kernel terminal
+             * from painting over it (serial output keeps working). */
+            console_screen_enable(0);
+            console_printf("[dev] /dev/fb0 opened fd=%d mode=%s (console handed to user space)\n",
                            (int64_t)fd, fbdev_mode_text(),
                            d->nonblock ? "O_NONBLOCK" : "blocking");
         }
@@ -224,7 +231,8 @@ int dev_io_close(int fd)
     if (d == NULL) return -EBADF_;
     if (d->kind == DEV_KIND_FB) {
         (void)fbdev_close();
-        console_printf("[dev] /dev/fb0 closed (fd=%d)\n", (int64_t)fd);
+        console_screen_enable(1);              /* hand the screen back to the terminal */
+        console_printf("[dev] /dev/fb0 closed (fd=%d), console restored\n", (int64_t)fd);
     } else if (d->kind == DEV_KIND_EVDEV) {
         console_printf("[dev] /dev/input/event0 closed (fd=%d opener=%d)\n",
                        (int64_t)fd, (int64_t)d->opener);

@@ -121,14 +121,17 @@ def collect_sources():
     arch += glob.glob(os.path.join(SRC, 'src', 'malloc', 'mallocng', ARCH, '*.c'))
     arch += glob.glob(os.path.join(SRC, 'compat', ARCH, '*.c'))
 
-    replaced = {os.path.basename(p) + '|' + os.path.dirname(p).replace(os.sep + ARCH, '')
-                for p in arch}
-    chosen = []
-    for p in base:
-        key = os.path.basename(p) + '|' + os.path.dirname(p)
-        if key in replaced:
-            continue
-        chosen.append(p)
+    # Replacement is by OBJECT name, not file name: musl builds
+    # src/thread/__set_thread_area.o either from the generic .c or from the x86_64
+    # .s, so comparing name+extension keeps BOTH and the linker may pick the generic
+    # C one. That is exactly how the first musl ring-3 run ended up calling
+    # set_thread_area(205) (the i386 path) and taking a #GP on x86_64.
+    def key(path):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        return stem + '|' + os.path.dirname(path).replace(os.sep + ARCH, '')
+
+    replaced = {key(p) for p in arch}
+    chosen = [p for p in base if key(p) not in replaced]
     chosen += arch
     return sorted(set(chosen))
 
@@ -182,7 +185,8 @@ def main():
         print(failed[0][1])
         return 1
 
-    objs = sorted(glob.glob(os.path.join(OBJ, '*.o')))
+    objs = [obj_path(s) for s in srcs]
+    objs = [o for o in objs if os.path.exists(o)]
     out = os.path.join(LIB, 'libc.a')
     if os.path.exists(out):
         os.remove(out)
