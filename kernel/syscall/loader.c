@@ -1,4 +1,16 @@
-/* SutureOS: 简易 ELF 加载器 (仅加载 PT_LOAD 段，跳入 entry) */
+/* SutureOS: user page allocator + the (legacy) ELF load probe.
+ *
+ * v0.73 (W1): loader_alloc_page() used to hand out pages from a 1 MiB static
+ * pool (`user_page_pool[256][512]`); it now allocates from the PMM, so the pages
+ * it returns are ordinary physical frames that the VMA address spaces can also
+ * use and that are returned by loader_free_page(). The function names stay
+ * because kernel/ipc/memfd.c and the kernel-context mmap path in mem.c use them.
+ *
+ * The ELF side here is the *probe* form (it loads into the identity-mapped
+ * window and returns the geometry); the real per-process ELF load path is the
+ * VMA-based userspace_load() in kernel/syscall/userspace.c. keepp this file's
+ * ELF code path honest: it does not map page-table entries by itself.
+ */
 #include <stitch/types.h>
 #include <stitch/string.h>
 #include <stitch/console.h>
@@ -69,77 +81,58 @@ int elf_load_user(const void *buf, size_t len,
     return 0;
 }
 
-static uint64_t user_page_pool[256][512] __attribute__((aligned(4096)));
-/* v0.57.0: bitmap instead of a monotonic cursor. This pool is the only source
- * of user pages for anonymous mmap (kernel/syscall/mem.c). The old cursor only
- * ever moved forward, so a program that mapped and unmapped memory ran the pool
- * dry; every later mmap then got loader_alloc_page() == NULL and mem.c mapped
- * physical page 0 with P|U set (pte_value = 0 | PTE_P | PTE_U) instead of
- * returning -ENOMEM. A bitmap plus loader_free_page makes munmap hand frames
- * back and lets mem.c roll back a partially failed mapping. */
-static uint8_t user_page_pool_used[256];
+/* ---------------- PMM-backed user page allocator ---------------- */
+
+extern uintptr_t moe_pmm_alloc(uint32_t n);
+extern void moe_pmm_free(uintptr_t base, uint32_t n);
+extern uint64_t moe_pmm_free_count(void);
 
 void *loader_alloc_page(void)
 {
-    for (int i = 0; i < 256; i++) {
-        if (!user_page_pool_used[i]) {
-            user_page_pool_used[i] = 1;
-            void *p = &user_page_pool[i][0];
-            memset(p, 0, 4096);
-            return p;
-        }
-    }
-    return NULL;
+    const uintptr_t pa = moe_pmm_alloc(1);
+    if (pa == 0) return NULL;
+    memset((void *)pa, 0, 4096);
+    return (void *)pa;
 }
 
 void loader_free_page(void *page)
 {
-    const uintptr_t base = (uintptr_t)&user_page_pool[0][0];
     const uintptr_t addr = (uintptr_t)page;
-    if (addr < base || addr >= base + sizeof(user_page_pool)) return;
-    const uintptr_t off = addr - base;
-    if ((off & 0xFFFu) != 0) return;                 /* not page-aligned */
-    const uintptr_t idx = off / 4096u;
-    if (idx >= 256u) return;
-    user_page_pool_used[idx] = 0;
+    if (addr == 0 || (addr & 0xFFFu) != 0) return;      /* not a page start */
+    moe_pmm_free(addr, 1);
 }
 
+/* Free physical pages left in the PMM (the loader no longer owns a pool of its
+ * own; kept for callers that ask "how much is available"). */
 uint32_t loader_pool_free_pages(void)
 {
-    uint32_t n = 0;
-    for (int i = 0; i < 256; i++)
-        if (!user_page_pool_used[i]) n++;
-    return n;
+    const uint64_t n = moe_pmm_free_count();
+    return (n > 0xFFFFFFFFull) ? 0xFFFFFFFFu : (uint32_t)n;
 }
 
-/* Self test: the pool must fill exactly 256 pages, report exhaustion as NULL,
- * give a freed page back to the next allocator, and end with the full pool
- * available again. Synthetic and self-contained - it never touches the
- * allocator state other modules rely on. */
+/* Self test: the allocator hands out distinct, page-aligned, zeroed PMM frames
+ * and gives them back on free (the PMM free count returns to its baseline). */
 void st_loader_pool_test(void)
 {
-    void *pages[256];
+    void *pages[8];
     bool ok = true;
-    const uint32_t before = loader_pool_free_pages();
+    const uint64_t before = moe_pmm_free_count();
 
-    for (int i = 0; i < 256; i++) {
+    for (int i = 0; i < 8; i++) {
         pages[i] = loader_alloc_page();
         ok = ok && (pages[i] != NULL);
+        ok = ok && (((uintptr_t)pages[i] & 0xFFFu) == 0);
+        if (pages[i] != NULL) {
+            const uint8_t *b = (const uint8_t *)pages[i];
+            ok = ok && (b[0] == 0 && b[2047] == 0 && b[4095] == 0);
+        }
     }
-    ok = ok && (loader_pool_free_pages() == 0);
-    ok = ok && (loader_alloc_page() == NULL);        /* pool exhausted -> NULL */
-
-    loader_free_page(pages[123]);
-    ok = ok && (loader_pool_free_pages() == 1);
-    void *again = loader_alloc_page();
-    ok = ok && (again == pages[123]);                /* the freed slot is reused */
-    loader_free_page(again);
-
-    for (int i = 0; i < 256; i++) {
-        if (i == 123) continue;
-        loader_free_page(pages[i]);
-    }
-    ok = ok && (loader_pool_free_pages() == before);
+    for (int i = 0; i < 8; i++)
+        for (int j = i + 1; j < 8; j++)
+            if (pages[i] != NULL && pages[j] != NULL) ok = ok && (pages[i] != pages[j]);
+    for (int i = 0; i < 8; i++)
+        if (pages[i] != NULL) loader_free_page(pages[i]);
+    ok = ok && (moe_pmm_free_count() == before);
     st_run("loader_pool", ok);
 }
 

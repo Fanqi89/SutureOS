@@ -231,12 +231,24 @@ int ring3_run_init(void)
 
 /* ---------------- general blob runner (ported libc programs) --------------- */
 
+static uint64_t user_build_argv(userspace_t *us, char *line);
+static void copy_argline(char *dst, size_t cap, const char *src);
+
+extern uint64_t moe_pmm_free_count(void);
+
 /* Run one program as the root of a fresh process session. The program may fork()
- * children and wait4() for them; they are all destroyed when the root exits. */
-int user_run_blob(const char *name, const uint8_t *blob, uint64_t len)
+ * children and wait4() for them; they are all destroyed when the root exits.
+ *
+ * `argline` (optional) is the exec argument line ("name arg1 ..."); it becomes
+ * the [argc][argv..] frame at the top of the user stack, which is also how the
+ * memvma acceptance picks a phase (run memvma2 -> "memvma 2"). */
+static int user_run_blob_argv(const char *name, const uint8_t *blob, uint64_t len,
+                              const char *argline)
 {
     userspace_t *us;
     int code;
+    uint64_t rsp;
+    const uint64_t pmm_before = moe_pmm_free_count();
 
     if (!g_ring3_ready) {
         sse_enable();
@@ -278,6 +290,30 @@ int user_run_blob(const char *name, const uint8_t *blob, uint64_t len)
         return -1;
     }
 
+    /* The stack is a lazy VMA: crt0's very first instruction reads [rsp] and the
+     * argv frame below is written by the kernel, so the top of the stack has to
+     * be backed before the first iretq. */
+    console_printf("[vma] pmm free before=%llu (program '%s')\n",
+                   pmm_before, (name != NULL) ? name : "?");
+    if (userspace_prefault(us, USER_STACK_TOP - 4u * USER_PAGE, 4u * USER_PAGE) != 0) {
+        console_printf("[user] '%s': could not back the initial stack\n",
+                       (name != NULL) ? name : "?");
+        proc_session_end();
+        return -1;
+    }
+    rsp = userspace_stack_top(us);
+    if (argline != NULL && argline[0] != '\0') {
+        char line[256];
+        copy_argline(line, sizeof(line), argline);
+        rsp = user_build_argv(us, line);
+        if (rsp == 0) {
+            console_printf("[user] '%s': argument line too long\n",
+                           (name != NULL) ? name : "?");
+            proc_session_end();
+            return -1;
+        }
+    }
+
     g_ring3_gs.kernel_rsp = proc_current_kstack_top() - 64;
     el0_validate_init();
     (void)el0_grant_range(USERSPACE_VA, USERSPACE_BYTES);
@@ -288,8 +324,8 @@ int user_run_blob(const char *name, const uint8_t *blob, uint64_t len)
     }
 
     console_printf("[user] running '%s': va=0x%llx len=%llu stack=0x%llx pml4=0x%llx\n",
-                   (name != NULL) ? name : "?", USERSPACE_VA, len,
-                   userspace_stack_top(us), us->pml4);
+                   (name != NULL) ? name : "?", USER_CODE_BASE, len,
+                   rsp, us->pml4);
 
     g_ring3_active = 1;
     g_ring3_exit_code = -1;
@@ -298,8 +334,7 @@ int user_run_blob(const char *name, const uint8_t *blob, uint64_t len)
     {
         extern void el0_enter_user_saved(uint64_t pml4, uint64_t entry,
                                          uint64_t stack_top, el0_kernel_state_t *state);
-        el0_enter_user_saved(us->pml4, userspace_entry(us), userspace_stack_top(us),
-                             &g_kstate);
+        el0_enter_user_saved(us->pml4, userspace_entry(us), rsp, &g_kstate);
     }
     g_ring3_active = 0;
     __asm__ volatile("sti");
@@ -311,7 +346,15 @@ int user_run_blob(const char *name, const uint8_t *blob, uint64_t len)
      * destroyed here (nothing is running any more, so their kernel stacks can be
      * handed back to the PMM). */
     proc_session_end();
+    console_printf("[vma] pmm free after=%llu delta=%lld\n",
+                   moe_pmm_free_count(),
+                   (long long)moe_pmm_free_count() - (long long)pmm_before);
     return code;
+}
+
+int user_run_blob(const char *name, const uint8_t *blob, uint64_t len)
+{
+    return user_run_blob_argv(name, blob, len, NULL);
 }
 
 /* ---------------- built-in program registry ---------------- */
@@ -379,6 +422,13 @@ extern const uint8_t _binary_wlclient_bin_size[];
 extern const uint8_t _binary_wltwo_bin_start[];
 extern const uint8_t _binary_wltwo_bin_end[];
 extern const uint8_t _binary_wltwo_bin_size[];
+/* W1 (v0.73): the modern-address-space acceptance program (user/apps/memvma.c).
+ * The memvma2/3/4 entries run the *same* blob with an argument line so the gate
+ * can drive the three fatal phases (out-of-bounds / stack guard / code write)
+ * without a second fixture; each phase ends with the process being killed. */
+extern const uint8_t _binary_memvma_bin_start[];
+extern const uint8_t _binary_memvma_bin_end[];
+extern const uint8_t _binary_memvma_bin_size[];
 
 typedef struct {
     const char *name;
@@ -409,7 +459,21 @@ static const user_program_t g_programs[] = {
     { "wlprobe", _binary_wlprobe_bin_start, _binary_wlprobe_bin_size },
     { "wlclient", _binary_wlclient_bin_start, _binary_wlclient_bin_size },
     { "wltwo", _binary_wltwo_bin_start, _binary_wltwo_bin_size },
+    /* W1 address-space acceptance (memvma phase 1 + three fatal variants). */
+    { "memvma", _binary_memvma_bin_start, _binary_memvma_bin_size },
+    { "memvma2", _binary_memvma_bin_start, _binary_memvma_bin_size },
+    { "memvma3", _binary_memvma_bin_start, _binary_memvma_bin_size },
+    { "memvma4", _binary_memvma_bin_start, _binary_memvma_bin_size },
 };
+
+/* Argument line for the variant entries (NULL = no argv frame). */
+static const char *program_argline(const char *name)
+{
+    if (strcmp(name, "memvma2") == 0) return "memvma 2";
+    if (strcmp(name, "memvma3") == 0) return "memvma 3";
+    if (strcmp(name, "memvma4") == 0) return "memvma 4";
+    return NULL;
+}
 
 /* ---- execve support ----
  * Called from syscall_dispatch_c() for SYS_EXECVE: rebuilds the *current* address
@@ -433,22 +497,20 @@ static const user_program_t g_programs[] = {
 #define RING3_FRAME_BYTES 1024
 #define RING3_FRAME_STR   128        /* bytes reserved for argc/argv[8]/NULL/envp[0] */
 
-/* Map a VA inside the user window to the kernel's identity-mapped bytes. Only one
- * page is allowed: every caller writes a small frame into the stack, never across
- * a page boundary. */
+/* Map a VA inside the user address space to the kernel's identity-mapped bytes.
+ * Only one page is allowed: every caller writes a small frame into the stack,
+ * never across a page boundary. The page is prefaulted here, so the kernel write
+ * never takes a #PF (under the VMA scheme the stack is lazy until touched). */
 static uint8_t *user_va_bytes(userspace_t *us, uint64_t va, uint64_t len)
 {
-    uint64_t off, page, inpage, pa;
+    uint64_t pa;
 
-    if (us == NULL || va < USERSPACE_VA) return NULL;
-    off = va - USERSPACE_VA;
-    if (off + len > USERSPACE_BYTES) return NULL;
-    page = off / 4096u;
-    inpage = off % 4096u;
-    if (inpage + len > 4096u) return NULL;
-    pa = us->page_pa[page];
+    if (us == NULL || len == 0 || len > USER_PAGE) return NULL;
+    if ((va & 0xFFF) + len > USER_PAGE) return NULL;
+    if (userspace_prefault(us, va & ~0xFFFULL, USER_PAGE) != 0) return NULL;
+    pa = userspace_phys(us, va);
     if (pa == 0) return NULL;
-    return (uint8_t *)(uintptr_t)(pa + inpage);
+    return (uint8_t *)(uintptr_t)pa;
 }
 
 /* Copy an exec line out of user memory (the window is zeroed by the load). */
@@ -674,7 +736,8 @@ int user_run_builtin(const char *name)
     for (uint64_t i = 0; i < sizeof(g_programs) / sizeof(g_programs[0]); i++) {
         if (strcmp(g_programs[i].name, name) == 0) {
             const uint64_t len = (uint64_t)(uintptr_t)g_programs[i].size_ptr;
-            return user_run_blob(g_programs[i].name, g_programs[i].start, len);
+            return user_run_blob_argv(g_programs[i].name, g_programs[i].start, len,
+                                      program_argline(name));
         }
     }
     return -1;
@@ -683,7 +746,8 @@ int user_run_builtin(const char *name)
 const char *user_builtin_list(void)
 {
     return "hello probe shell sigtest forktest "
-           "rls rcat rcp rmv rrm rmkdir rtouch rdf";
+           "rls rcat rcp rmv rrm rmkdir rtouch rdf "
+           "wlprobe wlclient wltwo memvma memvma2 memvma3 memvma4";
 }
 
 /* ---------------- acceptance ---------------- */

@@ -1,38 +1,57 @@
-/* SutureOS: per-process address spaces + copy-on-write. See userspace.h. */
+/* SutureOS: per-process address spaces with a VMA table (W1, v0.73).
+ *
+ * See userspace.h for the contract and the layout. The page-table chain is
+ *
+ *   PML4[0]  -> private PDPT   (slot 0 = kernel identity map copy, copied on
+ *                               creation; slot 1 = private PD for 1..2 GiB)
+ *   PDPT[1]  -> private PD     (512 x 2 MiB slots; a PT is allocated from the
+ *                               PMM the first time a page in that slot is used)
+ *   PD[i]    -> private PT     (4 KiB pages, rights from the segment/VMA)
+ *
+ * Everything below the "VMA-level helpers" section publishes the same symbols
+ * kernel/syscall/process.c, mem.c and ring3.c used before, and the fields
+ * `pt`/`page_pa[]` keep the old meaning for the first 16 image pages so the
+ * fork self-test in process.c (which owns proc_t and is not in W1's file set)
+ * keeps working unchanged.
+ */
 #include "userspace.h"
 
 #include <stitch/console.h>
 #include <stitch/string.h>
 #include "mmu.h"
 
-/* The window is at 1 GiB: PML4 index 0 (0..512 GiB) and PDPT index 1 (1..2 GiB).
- * Index 0 also holds the identity map, so the private PDPT copies the kernel's
- * entry 0 and replaces only PDPT slot 1. */
 #define USER_PML4_INDEX 0
 #define USER_PDPT_INDEX 1
-
-/* Everything except the physical address field (bits 51..12). Used to carry a
- * PTE's flags - including the NX bit at 63 - from the parent to the child. */
 #define PTE_ADDR_MASK   0x000FFFFFFFFFF000ull
+
+#define EINVAL_  22
+#define ENOMEM_  12
 
 extern uintptr_t moe_pmm_alloc(uint32_t n);
 extern void moe_pmm_free(uintptr_t base, uint32_t n);
+extern uint64_t moe_pmm_free_count(void);
+extern int proc_current_pid(void);
 
 static uint64_t kernel_pml4_pa(void)
 {
     return read_cr3() & ~0xFFFULL;
 }
 
+/* Reload CR3 only when the address space being edited is the live one: a
+ * non-current process cannot have translations cached in this TLB. */
+static void us_flush(userspace_t *us)
+{
+    if (us != NULL && (us->pml4 & ~0xFFFULL) == kernel_pml4_pa()) mmu_flush_tlb();
+}
+
 /* ---------------- frame reference map (keyed by physical frame) ----------------
  *
- * `fork` shares the window frames, so "who frees this page" can no longer be
- * answered from the owning userspace_t on its own. The map holds one entry per
- * *shared* window frame; a frame that is not in the table has exactly one owner.
- *
- * Sized for the worst case of PROC_MAX (kernel/syscall/process.h) processes that
- * all share nothing, plus headroom for the transient copies fork/exec make:
- * 8 * 16 = 128 live frames, and every process always has exactly 16. */
-#define FRAME_REF_MAX 160
+ * Fork shares the private frames, so "who frees this page" cannot be answered
+ * from the owning userspace_t alone. The map holds one entry per *shared* frame;
+ * a frame that is not in the table has exactly one owner. A fork that would need
+ * more entries than the table holds fails with -ENOMEM instead of losing track
+ * of a frame (which would be a double free later). */
+#define FRAME_REF_MAX 2048
 typedef struct {
     uint64_t pa;
     uint32_t refs;
@@ -49,7 +68,6 @@ static frame_ref_t *frame_find(uint64_t pa)
     return NULL;
 }
 
-/* Register a frame that now has one owner (a fresh window or a fresh COW copy). */
 static int frame_add(uint64_t pa)
 {
     pa &= PTE_ADDR_MASK;
@@ -62,11 +80,9 @@ static int frame_add(uint64_t pa)
             return 0;
         }
     }
-    return -1;                                  /* table full */
+    return -1;
 }
 
-/* One more owner of `pa`. Returns 0, or -1 when the table is full (fork then
- * fails instead of losing track of a shared frame). */
 static int frame_ref(uint64_t pa)
 {
     frame_ref_t *f;
@@ -78,8 +94,9 @@ static int frame_ref(uint64_t pa)
     return 0;
 }
 
-/* One fewer owner. Returns the number of owners that remain; 0 means "nobody maps
- * it any more, free the frame". An untracked frame counts as a single owner. */
+/* One fewer owner. The returned count is the number of owners that remain, so
+ * 0 means "nobody maps it any more, free the frame". An untracked frame counts
+ * as a single owner. */
 static uint32_t frame_unref(uint64_t pa)
 {
     frame_ref_t *f;
@@ -99,246 +116,686 @@ uint32_t userspace_frame_refs(uint64_t pa)
     return (f != NULL) ? f->refs : 0;
 }
 
-/* ---------------- creation / fork ---------------- */
+/* ---------------- page-table helpers ---------------- */
+
+static uint64_t *us_pt_for(userspace_t *us, uint64_t va, int create)
+{
+    uint64_t *pd;
+    uint64_t *pde;
+
+    if (us == NULL || us->pd == 0) return NULL;
+    pd = (uint64_t *)(uintptr_t)us->pd;
+    pde = &pd[(va >> 21) & 0x1FF];
+    if ((*pde & PTE_P) == 0) {
+        uint64_t pt;
+        if (!create) return NULL;
+        pt = (uint64_t)moe_pmm_alloc(1);
+        if (pt == 0) return NULL;
+        memset((void *)(uintptr_t)pt, 0, USER_PAGE);
+        *pde = (pt & ~0xFFFULL) | PTE_P | PTE_W | PTE_U;
+    }
+    return (uint64_t *)(uintptr_t)(*pde & PTE_ADDR_MASK);
+}
+
+static uint64_t *us_pte(userspace_t *us, uint64_t va, int create)
+{
+    uint64_t *pt = us_pt_for(us, va, create);
+    if (pt == NULL) return NULL;
+    return &pt[(va >> 12) & 0x1FF];
+}
+
+/* Rights of a VMA as page-table flags. Every user page is present + U and NX
+ * unless the segment is executable; only VMA_W pages get PTE_W. */
+static uint64_t vma_pte_flags(const user_vma_t *v)
+{
+    uint64_t f = PTE_P | PTE_U;
+    if ((v->flags & VMA_W) != 0) f |= PTE_W;
+    if ((v->flags & VMA_X) == 0) f |= PTE_NX;
+    return f;
+}
+
+/* The first 16 image pages have a compatibility view (process.c reads them). */
+static void us_note_image_page(userspace_t *us, uint64_t va, uint64_t pa)
+{
+    if (va < USER_CODE_BASE || va >= USER_CODE_BASE + USERSPACE_PAGES * USER_PAGE)
+        return;
+    us->page_pa[(va - USER_CODE_BASE) / USER_PAGE] = pa;
+}
+
+/* ---------------- VMA table ---------------- */
+
+static int vma_slot(userspace_t *us)
+{
+    for (int i = 0; i < USER_VMA_MAX; i++)
+        if (us->vma[i].type == VMA_FREE) return i;
+    return -1;
+}
+
+user_vma_t *userspace_vma_find(userspace_t *us, uint64_t va)
+{
+    if (us == NULL) return NULL;
+    for (int i = 0; i < USER_VMA_MAX; i++) {
+        user_vma_t *v = &us->vma[i];
+        if (v->type == VMA_FREE || v->len == 0) continue;
+        if (va >= v->start && va < v->start + v->len) return v;
+    }
+    return NULL;
+}
+
+static int vma_overlaps(userspace_t *us, uint64_t start, uint64_t len)
+{
+    const uint64_t end = start + len;
+    for (int i = 0; i < USER_VMA_MAX; i++) {
+        const user_vma_t *v = &us->vma[i];
+        if (v->type == VMA_FREE || v->len == 0) continue;
+        if (start < v->start + v->len && v->start < end) return 1;
+    }
+    return 0;
+}
+
+int userspace_vma_add(userspace_t *us, uint32_t type, uint32_t flags,
+                      uint64_t start, uint64_t len)
+{
+    int slot;
+
+    if (us == NULL || len == 0) return -1;
+    if ((start & 0xFFF) != 0 || (len & 0xFFF) != 0) return -1;
+    if (vma_overlaps(us, start, len)) return -1;
+    slot = vma_slot(us);
+    if (slot < 0) return -1;
+    us->vma[slot].type = type;
+    us->vma[slot].flags = flags;
+    us->vma[slot].start = start;
+    us->vma[slot].len = len;
+    return 0;
+}
+
+/* Split the segment containing `va` so that `va` is a boundary. `va` at a
+ * segment start (or outside every segment) is already a boundary. */
+int userspace_vma_split(userspace_t *us, uint64_t va)
+{
+    user_vma_t *v;
+    int slot;
+
+    if (us == NULL) return -1;
+    v = userspace_vma_find(us, va);
+    if (v == NULL) return 0;
+    if (v->start == va) return 0;
+    slot = vma_slot(us);
+    if (slot < 0) return -1;
+    us->vma[slot] = *v;
+    us->vma[slot].start = va;
+    us->vma[slot].len = (v->start + v->len) - va;
+    v->len = va - v->start;
+    return 0;
+}
+
+int userspace_vma_remove(userspace_t *us, uint64_t start, uint64_t len)
+{
+    const uint64_t end = start + len;
+
+    if (us == NULL || len == 0) return -1;
+    /* both ends become boundaries first, so every clip below is whole-VMA */
+    if (userspace_vma_split(us, start) != 0) return -1;
+    if (userspace_vma_split(us, end) != 0) return -1;
+    for (int i = 0; i < USER_VMA_MAX; i++) {
+        user_vma_t *v = &us->vma[i];
+        if (v->type == VMA_FREE || v->len == 0) continue;
+        if (v->start >= start && v->start + v->len <= end) {
+            v->type = VMA_FREE;
+            v->flags = 0;
+            v->start = 0;
+            v->len = 0;
+        }
+    }
+    return 0;
+}
+
+/* ---------------- table setup / teardown ---------------- */
+
+/* Copy the kernel's PML4 into a fresh user PML4 and build the private window
+ * chain. us->pml4/pdpt/pd must already be allocated and zeroed. */
+static void us_share_kernel_half(userspace_t *us)
+{
+    uint64_t *kern = (uint64_t *)(uintptr_t)kernel_pml4_pa();
+    uint64_t *kpdpt = (uint64_t *)(uintptr_t)(kern[0] & PTE_ADDR_MASK);
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)us->pml4;
+    uint64_t *pdpt = (uint64_t *)(uintptr_t)us->pdpt;
+
+    memcpy(pml4, kern, USER_PAGE);
+    pml4[USER_PML4_INDEX] = (us->pdpt & ~0xFFFULL) | PTE_P | PTE_W | PTE_U;
+    memcpy(pdpt, kpdpt, USER_PAGE);
+    pdpt[USER_PDPT_INDEX] = (us->pd & ~0xFFFULL) | PTE_P | PTE_W | PTE_U;
+}
+
+static int us_alloc_tables(userspace_t *us)
+{
+    memset(us, 0, sizeof(*us));
+    us->pml4 = (uint64_t)moe_pmm_alloc(1);
+    us->pdpt = (uint64_t)moe_pmm_alloc(1);
+    us->pd = (uint64_t)moe_pmm_alloc(1);
+    if (us->pml4 == 0 || us->pdpt == 0 || us->pd == 0) {
+        if (us->pdpt != 0) moe_pmm_free(us->pdpt, 1);
+        if (us->pd != 0) moe_pmm_free(us->pd, 1);
+        if (us->pml4 != 0) moe_pmm_free(us->pml4, 1);
+        memset(us, 0, sizeof(*us));
+        return -1;
+    }
+    memset((void *)(uintptr_t)us->pml4, 0, USER_PAGE);
+    memset((void *)(uintptr_t)us->pdpt, 0, USER_PAGE);
+    memset((void *)(uintptr_t)us->pd, 0, USER_PAGE);
+    us_share_kernel_half(us);
+    return 0;
+}
+
+static void us_free_tables(userspace_t *us)
+{
+    if (us->pd != 0) {
+        uint64_t *pd = (uint64_t *)(uintptr_t)us->pd;
+        for (int i = 0; i < 512; i++) {
+            const uint64_t e = pd[i];
+            if ((e & PTE_P) != 0 && (e & PTE_PS) == 0)
+                moe_pmm_free(e & PTE_ADDR_MASK, 1);
+            pd[i] = 0;
+        }
+    }
+    if (us->pdpt != 0) moe_pmm_free(us->pdpt, 1);
+    if (us->pd != 0) moe_pmm_free(us->pd, 1);
+    if (us->pml4 != 0) moe_pmm_free(us->pml4, 1);
+    us->pml4 = us->pdpt = us->pd = us->pt = 0;
+}
+
+/* Free every page of every segment (memfd frames belong to the object, not to
+ * the address space) and every PT, keeping the outer tables. */
+static void us_unmap_all(userspace_t *us)
+{
+    for (int i = 0; i < USER_VMA_MAX; i++) {
+        user_vma_t *v = &us->vma[i];
+        if (v->type == VMA_FREE || v->len == 0) continue;
+        for (uint64_t p = v->start; p < v->start + v->len; p += USER_PAGE) {
+            uint64_t *pte = us_pte(us, p, 0);
+            uint64_t e;
+            if (pte == NULL) continue;
+            e = *pte;
+            if ((e & PTE_P) == 0) continue;
+            if (v->type != VMA_MEMFD) {
+                const uint64_t pa = e & PTE_ADDR_MASK;
+                if (frame_unref(pa) == 0) moe_pmm_free(pa, 1);
+            }
+            *pte = 0;
+        }
+        v->type = VMA_FREE;
+        v->flags = 0;
+        v->start = 0;
+        v->len = 0;
+    }
+    if (us->pd != 0) {
+        uint64_t *pd = (uint64_t *)(uintptr_t)us->pd;
+        for (int i = 0; i < 512; i++) {
+            const uint64_t e = pd[i];
+            if ((e & PTE_P) != 0 && (e & PTE_PS) == 0) moe_pmm_free(e & PTE_ADDR_MASK, 1);
+            pd[i] = 0;
+        }
+    }
+    memset(us->page_pa, 0, sizeof(us->page_pa));
+    us->pt = 0;
+}
+
+/* Opening segments of every address space: a 64 KiB RWX image window (flat
+ * blob loader; the ELF path re-maps the same window per segment) and the 8 MiB
+ * stack, which is lazy and has a guard page below USER_STACK_LIMIT. */
+static int us_add_default_vmas(userspace_t *us)
+{
+    if (userspace_vma_add(us, VMA_IMAGE, VMA_R | VMA_W | VMA_X,
+                          USER_CODE_BASE, USER_IMAGE_MAX) != 0) return -1;
+    if (userspace_vma_add(us, VMA_MMAP, VMA_R | VMA_W,
+                          USER_STACK_LIMIT + USER_PAGE_GUARD,
+                          USER_STACK_TOP - USER_STACK_LIMIT - USER_PAGE_GUARD) != 0)
+        return -1;
+    return 0;
+}
 
 int userspace_create(userspace_t *us)
 {
-    uint64_t *kern;
-    uint64_t *pml4;
-    uint64_t *kpdpt;
-    uint64_t *pdpt;
-    uint64_t *pd;
     uint64_t *pt;
-    uint64_t pa;
 
     if (us == NULL) return -1;
-    memset(us, 0, sizeof(*us));
-
-    kern = (uint64_t *)(uintptr_t)kernel_pml4_pa();
-
-    /* The window's physical pages and the three page-table pages must come from
-     * the PMM in one piece each (identity mapped, so we can write them directly). */
-    pa = (uint64_t)moe_pmm_alloc(USERSPACE_PAGES);
-    if (pa == 0) return -1;
-
-    /* The four page-table pages come from the PMM too (identity mapped, so they can
-     * be written directly) and are released in userspace_destroy(); the static MMU
-     * pool only has a handful of pages and would run out after a few programs. */
-    {
-        uint64_t tables = (uint64_t)moe_pmm_alloc(4);
-        if (tables == 0) { moe_pmm_free((uintptr_t)pa, USERSPACE_PAGES); return -1; }
-        pml4 = (uint64_t *)(uintptr_t)(tables + 0 * 4096u);
-        pdpt = (uint64_t *)(uintptr_t)(tables + 1 * 4096u);
-        pd   = (uint64_t *)(uintptr_t)(tables + 2 * 4096u);
-        pt   = (uint64_t *)(uintptr_t)(tables + 3 * 4096u);
-        memset(pml4, 0, 4096);
-        memset(pdpt, 0, 4096);
-        memset(pd, 0, 4096);
-        memset(pt, 0, 4096);
-        us->tables = tables;
+    if (us_alloc_tables(us) != 0) return -1;
+    us->brk = USER_HEAP_START;
+    us->mmap_next = USER_MMAP_START;
+    if (us_add_default_vmas(us) != 0) {
+        us_free_tables(us);
+        memset(us, 0, sizeof(*us));
+        return -1;
     }
-
-    /* 1. share the whole kernel map (identity map + MMIO windows) */
-    memcpy(pml4, kern, 4096);
-    pml4[USER_PML4_INDEX] = (uint64_t)(uintptr_t)pdpt | PTE_P | PTE_W | PTE_U;
-
-    /* 2. copy the kernel's low PDPT (identity map 0..1 GiB) into the private one */
-    kpdpt = (uint64_t *)(uintptr_t)(kern[0] & ~0xFFFULL);
-    memcpy(pdpt, kpdpt, 4096);
-    pdpt[USER_PDPT_INDEX] = (uint64_t)(uintptr_t)pd | PTE_P | PTE_W | PTE_U;
-
-    /* 3. the PD/PT chain for the window: 0x40000000 is PD index 0, PT index 0..15 */
-    memset(pd, 0, 4096);
-    memset(pt, 0, 4096);
-    pd[0] = (uint64_t)(uintptr_t)pt | PTE_P | PTE_W | PTE_U;
-    for (uint64_t i = 0; i < USERSPACE_PAGES; i++) {
-        const int is_stack = (i >= (uint64_t)USERSPACE_CODE_PAGES);
-        uint64_t flags = PTE_P | PTE_U | PTE_W;
-        if (is_stack) flags |= PTE_NX;             /* stack is not executable */
-        us->page_pa[i] = pa + i * 4096u;
-        if (frame_add(us->page_pa[i]) != 0) {
-            for (uint64_t j = 0; j < i; j++) (void)frame_unref(us->page_pa[j]);
-            moe_pmm_free((uintptr_t)pa, USERSPACE_PAGES);
-            moe_pmm_free((uintptr_t)us->tables, 4);
-            memset(us, 0, sizeof(*us));
-            return -1;
-        }
-        pt[i] = us->page_pa[i] | flags;
+    /* the image PT must exist: process.c's fork self-test dereferences us->pt */
+    pt = us_pt_for(us, USER_CODE_BASE, 1);
+    if (pt == NULL) {
+        us_free_tables(us);
+        memset(us, 0, sizeof(*us));
+        return -1;
     }
-
-    us->pml4 = (uint64_t)(uintptr_t)pml4;
-    us->pages = pa;
     us->pt = (uint64_t)(uintptr_t)pt;
     us->in_use = 1;
     return 0;
 }
 
+/* ---------------- fork ---------------- */
+
 int userspace_fork_create(userspace_t *child, const userspace_t *parent)
 {
-    uint64_t *kern;
-    uint64_t *cpml4, *cpdpt, *cpd, *cpt;
-    uint64_t *ppt;
-    uint64_t tables;
+    userspace_t *par = (userspace_t *)parent;   /* page tables are read-only here */
 
-    if (child == NULL || parent == NULL || !parent->in_use || parent->pt == 0) return -1;
-    memset(child, 0, sizeof(*child));
+    if (child == NULL || parent == NULL || !parent->in_use) return -1;
+    if (us_alloc_tables(child) != 0) return -1;
+    memcpy(child->vma, parent->vma, sizeof(parent->vma));
+    child->brk = parent->brk;
+    child->mmap_next = parent->mmap_next;
+    child->in_use = 1;                 /* rollback below goes through destroy */
 
-    kern = (uint64_t *)(uintptr_t)kernel_pml4_pa();
-    ppt = (uint64_t *)(uintptr_t)parent->pt;
+    /* Every segment: copy the PT of each touched 2 MiB slot, then COW every
+     * present private page in it. memfd (MAP_SHARED) pages stay shared and
+     * writable - they belong to the memfd object, not to either process. */
+    for (int i = 0; i < USER_VMA_MAX; i++) {
+        const user_vma_t *v = &parent->vma[i];
+        uint64_t p;
 
-    tables = (uint64_t)moe_pmm_alloc(4);
-    if (tables == 0) return -1;
-    cpml4 = (uint64_t *)(uintptr_t)(tables + 0 * 4096u);
-    cpdpt = (uint64_t *)(uintptr_t)(tables + 1 * 4096u);
-    cpd   = (uint64_t *)(uintptr_t)(tables + 2 * 4096u);
-    cpt   = (uint64_t *)(uintptr_t)(tables + 3 * 4096u);
-    memset(cpml4, 0, 4096);
-    memset(cpdpt, 0, 4096);
-    memset(cpd, 0, 4096);
-    memset(cpt, 0, 4096);
-    child->tables = tables;
+        if (v->type == VMA_FREE || v->len == 0) continue;
+        for (p = v->start & ~(0x1FFFFFull); p < v->start + v->len; p += 0x200000ull) {
+            uint64_t *ppt = us_pt_for(par, p, 0);
+            uint64_t *cpt;
 
-    /* kernel half shared, window chain private (same shape as userspace_create) */
-    memcpy(cpml4, kern, 4096);
-    cpml4[USER_PML4_INDEX] = (uint64_t)(uintptr_t)cpdpt | PTE_P | PTE_W | PTE_U;
-    memcpy(cpdpt, (const void *)(uintptr_t)(kern[0] & ~0xFFFULL), 4096);
-    cpd[0] = (uint64_t)(uintptr_t)cpt | PTE_P | PTE_W | PTE_U;
-    cpdpt[USER_PDPT_INDEX] = (uint64_t)(uintptr_t)cpd | PTE_P | PTE_W | PTE_U;
+            if (ppt == NULL) continue;
+            cpt = us_pt_for(child, p, 1);
+            if (cpt == NULL) {
+                userspace_destroy(child);
+                return -1;
+            }
+            memcpy(cpt, ppt, USER_PAGE);
+            for (int k = 0; k < 512; k++) {
+                const uint64_t e = ppt[k];
+                uint64_t pa;
+                uint64_t f;
 
-    /* Every window page is shared: both sides lose PTE_W and gain PTE_COW, and the
-     * frame gains a second owner. Reference counting has to succeed for *every*
-     * page or the fork is undone - a half-shared window would double-free. */
-    for (uint64_t i = 0; i < USERSPACE_PAGES; i++) {
-        const uint64_t pa = parent->page_pa[i];
-        const uint64_t flags = ppt[i] & ~PTE_ADDR_MASK;   /* P U A D G COW NX */
-        const uint64_t shared = (flags & ~PTE_W) | PTE_COW | PTE_P | PTE_U;
-
-        if (pa == 0 || frame_ref(pa) != 0) {
-            for (uint64_t j = 0; j < i; j++) (void)frame_unref(parent->page_pa[j]);
-            moe_pmm_free((uintptr_t)tables, 4);
-            memset(child, 0, sizeof(*child));
-            return -1;
+                if ((e & PTE_P) == 0) continue;
+                pa = e & PTE_ADDR_MASK;
+                if (v->type == VMA_MEMFD) continue;      /* shared, no COW */
+                f = e & ~PTE_ADDR_MASK;
+                if (frame_ref(pa) != 0) {                /* table full: undo */
+                    for (int j = 0; j < k; j++) {
+                        const uint64_t ce = cpt[j];
+                        if ((ce & PTE_P) != 0) {
+                            (void)frame_unref(ce & PTE_ADDR_MASK);
+                            cpt[j] = 0;
+                        }
+                    }
+                    userspace_destroy(child);
+                    return -1;
+                }
+                f = (f & ~PTE_W) | PTE_COW | PTE_P | PTE_U;
+                ppt[k] = pa | f;
+                cpt[k] = pa | f;
+            }
         }
-        child->page_pa[i] = pa;
-        cpt[i] = (pa & ~0xFFFULL) | shared;
-        /* the parent must fault on its next write too */
-        ppt[i] = (pa & ~0xFFFULL) | shared;
     }
-
-    mmu_flush_tlb();
-
-    child->pml4 = (uint64_t)(uintptr_t)cpml4;
-    child->pages = parent->pages;
-    child->pt = (uint64_t)(uintptr_t)cpt;
-    child->in_use = 1;
+    memcpy(child->page_pa, parent->page_pa, sizeof(parent->page_pa));
+    {
+        uint64_t *cpt = us_pt_for(child, USER_CODE_BASE, 0);
+        child->pt = (cpt != NULL) ? (uint64_t)(uintptr_t)cpt : 0;
+    }
+    us_flush(par);          /* the parent may be the live address space */
     return 0;
 }
+
+/* ---------------- image load ---------------- */
 
 int userspace_load(userspace_t *us, const uint8_t *blob, uint64_t len)
 {
     uint64_t done = 0;
+    uint64_t npages;
 
     if (us == NULL || !us->in_use || blob == NULL || len == 0) return -1;
-    if (len > (uint64_t)USERSPACE_CODE_PAGES * 4096u) return -1;
+    if (len > USER_IMAGE_MAX) return -1;
 
-    /* A page that is still shared with another process must become private before
-     * its content is replaced, otherwise execve() would rewrite a sibling's text. */
-    for (uint64_t i = 0; i < USERSPACE_PAGES; i++) {
-        const uint64_t pa = us->page_pa[i];
-        if (pa == 0) return -1;
-        if (userspace_frame_refs(pa) > 1) {
-            const uint64_t fresh = (uint64_t)moe_pmm_alloc(1);
-            uint64_t flags;
-            if (fresh == 0) return -1;
-            memcpy((void *)(uintptr_t)fresh, (const void *)(uintptr_t)pa, 4096);
-            if (frame_add(fresh) != 0) { moe_pmm_free((uintptr_t)fresh, 1); return -1; }
-            (void)frame_unref(pa);
-            us->page_pa[i] = fresh;
-            flags = ((uint64_t *)(uintptr_t)us->pt)[i] & ~PTE_ADDR_MASK;
-            ((uint64_t *)(uintptr_t)us->pt)[i] =
-                fresh | ((flags & ~PTE_COW) | PTE_P | PTE_U | PTE_W);
-        }
-        memset((void *)(uintptr_t)us->page_pa[i], 0, 4096);
+    us_unmap_all(us);
+    us->brk = USER_HEAP_START;
+    us->mmap_next = USER_MMAP_START;
+    if (us_add_default_vmas(us) != 0) return -1;
+    {
+        uint64_t *pt = us_pt_for(us, USER_CODE_BASE, 1);
+        if (pt == NULL) return -1;
+        us->pt = (uint64_t)(uintptr_t)pt;
     }
-
-    /* The window pages are identity mapped in the kernel, so write them directly. */
-    for (uint64_t i = 0; i < USERSPACE_PAGES && done < len; i++) {
+    npages = (len + USER_PAGE - 1) / USER_PAGE;
+    for (uint64_t i = 0; i < npages; i++) {
+        uint64_t pa = (uint64_t)moe_pmm_alloc(1);
+        uint64_t *pte;
         uint64_t n = len - done;
-        if (n > 4096) n = 4096;
-        memcpy((void *)(uintptr_t)us->page_pa[i], blob + done, (size_t)n);
+        if (pa == 0) return -1;
+        memset((void *)(uintptr_t)pa, 0, USER_PAGE);
+        if (n > USER_PAGE) n = USER_PAGE;
+        memcpy((void *)(uintptr_t)pa, blob + done, (size_t)n);
         done += n;
+        pte = us_pte(us, USER_CODE_BASE + i * USER_PAGE, 1);
+        if (pte == NULL) { moe_pmm_free(pa, 1); return -1; }
+        *pte = (pa & ~0xFFFULL) | PTE_P | PTE_U | PTE_W;   /* flat blob: RWX */
+        us_note_image_page(us, USER_CODE_BASE + i * USER_PAGE, pa);
     }
-    mmu_flush_tlb();
+    /* The stack is lazily grown by write faults, but the program's very first
+     * instruction *reads* [rsp] (crt0's argc detection) and intr.c only routes
+     * write faults to userspace_cow_fault, so the top 16 KiB is prefaulted. */
+    if (userspace_prefault(us, USER_STACK_TOP - 4 * USER_PAGE, 4 * USER_PAGE) != 0)
+        return -1;
+    us_flush(us);
     return 0;
 }
 
 uint64_t userspace_entry(const userspace_t *us)
 {
     (void)us;
-    return USERSPACE_VA;
+    return USER_CODE_BASE;
 }
 
 uint64_t userspace_stack_top(const userspace_t *us)
 {
     (void)us;
-    return USERSPACE_VA + USERSPACE_BYTES - 16u;
+    return USER_STACK_TOP - 16u;
 }
 
 void userspace_destroy(userspace_t *us)
 {
     if (us == NULL || !us->in_use) return;
-    for (uint64_t i = 0; i < USERSPACE_PAGES; i++) {
-        const uint64_t pa = us->page_pa[i];
-        if (pa == 0) continue;
-        if (frame_unref(pa) == 0) moe_pmm_free((uintptr_t)pa, 1);
-        us->page_pa[i] = 0;
-    }
-    if (us->tables != 0) moe_pmm_free((uintptr_t)us->tables, 4);
+    us_unmap_all(us);
+    us_free_tables(us);
     memset(us, 0, sizeof(*us));
+}
+
+/* ---------------- lazy allocation / copy-on-write (the #PF hook) ---------- */
+
+static void vma_log_fault(uint64_t va, const char *kind)
+{
+    console_printf("[vma] fault va=0x%llx kind=%s pid=%d\n",
+                   va, kind, (int64_t)proc_current_pid());
+}
+
+static int us_map_lazy_page(userspace_t *us, user_vma_t *v, uint64_t va)
+{
+    uint64_t pa = (uint64_t)moe_pmm_alloc(1);
+    uint64_t *pte;
+
+    if (pa == 0) return -1;
+    memset((void *)(uintptr_t)pa, 0, USER_PAGE);
+    pte = us_pte(us, va, 1);
+    if (pte == NULL) { moe_pmm_free(pa, 1); return -1; }
+    *pte = (pa & ~0xFFFULL) | vma_pte_flags(v);
+    us_note_image_page(us, va, pa);
+    return 0;
 }
 
 int userspace_cow_fault(userspace_t *us, uint64_t fault_va)
 {
-    uint64_t idx;
-    uint64_t *pt;
-    uint64_t pte, pa, flags;
-    uint32_t refs;
+    user_vma_t *v;
+    uint64_t *pte;
+    uint64_t ptev;
 
-    if (us == NULL || !us->in_use || us->pt == 0) return -1;
-    if (fault_va < USERSPACE_VA || fault_va >= USERSPACE_VA + USERSPACE_BYTES) return -1;
+    if (us == NULL || !us->in_use) return -1;
+    v = userspace_vma_find(us, fault_va);
+    pte = us_pte(us, fault_va, 0);
+    ptev = (pte != NULL) ? *pte : 0;
 
-    idx = (fault_va - USERSPACE_VA) / 4096u;
-    if (idx >= (uint64_t)USERSPACE_PAGES) return -1;
-    pt = (uint64_t *)(uintptr_t)us->pt;
-    pte = pt[idx];
-    if ((pte & PTE_P) == 0 || (pte & PTE_COW) == 0 || (pte & PTE_U) == 0) return -1;
-
-    pa = us->page_pa[idx];
-    if (pa == 0) return -1;
-    flags = pte & ~PTE_ADDR_MASK;
-    refs = userspace_frame_refs(pa);
-
-    if (refs > 1) {
-        /* somebody else still maps this frame: give this process its own copy */
-        const uint64_t fresh = (uint64_t)moe_pmm_alloc(1);
-        if (fresh == 0) return -1;
-        memcpy((void *)(uintptr_t)fresh, (const void *)(uintptr_t)pa, 4096);
-        if (frame_add(fresh) != 0) { moe_pmm_free((uintptr_t)fresh, 1); return -1; }
-        (void)frame_unref(pa);
-        us->page_pa[idx] = fresh;
-        pt[idx] = (fresh & ~0xFFFULL) | ((flags & ~PTE_COW) | PTE_P | PTE_U | PTE_W);
-    } else {
-        /* last reference (or an untracked frame): the content is already private,
-         * so just drop the write protection - no copy at all. This is the "other
-         * side was the last reference" shortcut: PTE_COW is per-mapping, the
-         * reference count is the truth. */
-        pt[idx] = (pa & ~0xFFFULL) | ((flags & ~PTE_COW) | PTE_P | PTE_U | PTE_W);
+    if (v == NULL) {
+        const char *kind = "unmapped";
+        if (fault_va >= USER_STACK_LIMIT &&
+            fault_va < USER_STACK_LIMIT + USER_PAGE_GUARD)
+            kind = "stack-guard";
+        else if (fault_va >= USER_MMAP_MAX &&
+                 fault_va < USER_MMAP_MAX + USER_PAGE_GUARD)
+            kind = "mmap-guard";
+        else if (fault_va >= USER_STACK_TOP)
+            kind = "stack-overflow";
+        vma_log_fault(fault_va, kind);
+        return -1;
     }
 
-    mmu_flush_tlb();
-    if ((pt[idx] & (PTE_P | PTE_W)) != (PTE_P | PTE_W) || (pt[idx] & PTE_COW) != 0)
+    if ((ptev & PTE_P) == 0) {
+        /* lazy allocation: the contract §3 rule */
+        if (v->type == VMA_MEMFD) {
+            vma_log_fault(fault_va, "memfd-unmapped");
+            return -1;
+        }
+        if (us_map_lazy_page(us, v, fault_va) != 0) {
+            vma_log_fault(fault_va, "out-of-memory");
+            return -1;
+        }
+        us_flush(us);
+        return 0;
+    }
+
+    /* present: only a private COW page is resolvable from here */
+    if (v->type == VMA_MEMFD) {
+        vma_log_fault(fault_va, "memfd-read-only");
         return -1;
+    }
+    if ((ptev & PTE_COW) == 0) {
+        vma_log_fault(fault_va, (v->type == VMA_IMAGE) ? "code-write" : "perm");
+        return -1;
+    }
+
+    {
+        const uint64_t pa = ptev & PTE_ADDR_MASK;
+        const uint64_t flags = ptev & ~PTE_ADDR_MASK;
+        const uint32_t refs = userspace_frame_refs(pa);
+
+        if (refs > 1) {
+            const uint64_t fresh = (uint64_t)moe_pmm_alloc(1);
+            uint64_t *np;
+            if (fresh == 0) {
+                vma_log_fault(fault_va, "out-of-memory");
+                return -1;
+            }
+            memcpy((void *)(uintptr_t)fresh, (const void *)(uintptr_t)pa, USER_PAGE);
+            if (frame_add(fresh) != 0) {
+                moe_pmm_free(fresh, 1);
+                vma_log_fault(fault_va, "out-of-memory");
+                return -1;
+            }
+            (void)frame_unref(pa);
+            np = us_pte(us, fault_va, 1);
+            if (np == NULL) { moe_pmm_free(fresh, 1); return -1; }
+            *np = (fresh & ~0xFFFULL) | ((flags & ~PTE_COW) | PTE_P | PTE_U | PTE_W);
+            us_note_image_page(us, fault_va, fresh & ~0xFFFULL);
+        } else {
+            /* last reference: the content is already private, just unlock it */
+            uint64_t *np = us_pte(us, fault_va, 1);
+            if (np == NULL) return -1;
+            *np = (pa & ~0xFFFULL) | ((flags & ~PTE_COW) | PTE_P | PTE_U | PTE_W);
+        }
+    }
+    us_flush(us);
     return 0;
+}
+
+/* ---------------- VMA-level helpers for mem.c ---------------- */
+
+uint64_t userspace_alloc_mmap(userspace_t *us, uint64_t len)
+{
+    uint64_t v;
+
+    if (us == NULL || len == 0) return 0;
+    v = (us->mmap_next + 0xFFF) & ~0xFFFULL;
+    if (v < USER_MMAP_START) v = USER_MMAP_START;
+    for (int guard = 0; guard < USER_VMA_MAX * 2 + 8; guard++) {
+        uint64_t next = v;
+        int moved = 0;
+
+        if (v + len > USER_MMAP_MAX) return 0;      /* keep the top guard clear */
+        for (int i = 0; i < USER_VMA_MAX; i++) {
+            const user_vma_t *o = &us->vma[i];
+            if (o->type == VMA_FREE || o->len == 0) continue;
+            if (v < o->start + o->len && o->start < v + len) {
+                if (o->start + o->len > next) next = (o->start + o->len + 0xFFF) & ~0xFFFULL;
+                moved = 1;
+            }
+        }
+        if (!moved) {
+            us->mmap_next = v + len;
+            return v;
+        }
+        v = next;
+    }
+    return 0;
+}
+
+int userspace_ensure_tables(userspace_t *us, uint64_t va, uint64_t len)
+{
+    uint64_t end;
+
+    if (us == NULL || len == 0) return -1;
+    end = va + len;
+    for (uint64_t p = va & ~(0x1FFFFFull); p < end; p += 0x200000ull) {
+        if (us_pt_for(us, p, 1) == NULL) return -1;
+    }
+    return 0;
+}
+
+int userspace_prefault(userspace_t *us, uint64_t va, uint64_t len)
+{
+    uint64_t end;
+
+    if (us == NULL || len == 0) return -1;
+    va &= ~0xFFFULL;
+    end = (va + len + 0xFFF) & ~0xFFFULL;
+    for (uint64_t p = va; p < end; p += USER_PAGE) {
+        user_vma_t *v = userspace_vma_find(us, p);
+        uint64_t *pte;
+        if (v == NULL) return -1;
+        pte = us_pte(us, p, 1);
+        if (pte == NULL) return -1;
+        if ((*pte & PTE_P) != 0) continue;
+        if (us_map_lazy_page(us, v, p) != 0) return -1;
+    }
+    us_flush(us);
+    return 0;
+}
+
+uint64_t userspace_phys(userspace_t *us, uint64_t va)
+{
+    uint64_t *pte;
+    if (us == NULL) return 0;
+    pte = us_pte(us, va, 0);
+    if (pte == NULL || (*pte & PTE_P) == 0) return 0;
+    return (*pte & PTE_ADDR_MASK) | (va & 0xFFF);
+}
+
+int userspace_unmap(userspace_t *us, uint64_t va, uint64_t len)
+{
+    uint64_t end;
+
+    if (us == NULL || len == 0 || (va & 0xFFF) != 0) return -EINVAL_;
+    end = va + len;
+    for (uint64_t p = va; p < end; p += USER_PAGE) {
+        user_vma_t *v = userspace_vma_find(us, p);
+        uint64_t *pte = us_pte(us, p, 0);
+        uint64_t e;
+        if (pte == NULL) continue;
+        e = *pte;
+        if ((e & PTE_P) == 0) continue;
+        if (v != NULL && v->type != VMA_MEMFD) {
+            const uint64_t pa = e & PTE_ADDR_MASK;
+            if (frame_unref(pa) == 0) moe_pmm_free(pa, 1);
+        }
+        *pte = 0;
+        us_note_image_page(us, p, 0);
+    }
+    (void)userspace_vma_remove(us, va, len);
+    us_flush(us);
+    return 0;
+}
+
+int userspace_protect(userspace_t *us, uint64_t va, uint64_t len, uint32_t rwx)
+{
+    uint64_t end;
+
+    if (us == NULL || len == 0 || (va & 0xFFF) != 0) return -EINVAL_;
+    if ((rwx & VMA_W) != 0 && (rwx & VMA_X) != 0) return -EINVAL_;   /* W^X */
+    end = va + len;
+    for (uint64_t p = va; p < end; p += USER_PAGE)
+        if (userspace_vma_find(us, p) == NULL) return -ENOMEM_;
+    if (userspace_vma_split(us, va) != 0) return -ENOMEM_;
+    if (userspace_vma_split(us, end) != 0) return -ENOMEM_;
+    for (int i = 0; i < USER_VMA_MAX; i++) {
+        user_vma_t *v = &us->vma[i];
+        if (v->type == VMA_FREE || v->len == 0) continue;
+        if (v->start >= va && v->start < end) v->flags = rwx;
+    }
+    for (uint64_t p = va; p < end; p += USER_PAGE) {
+        uint64_t *pte = us_pte(us, p, 0);
+        uint64_t e;
+        if (pte == NULL) continue;
+        e = *pte;
+        if ((e & PTE_P) == 0) continue;
+        {
+            const uint64_t pa = e & PTE_ADDR_MASK;
+            const uint64_t cow = e & PTE_COW;
+            uint64_t f = PTE_P | PTE_U;
+            if ((rwx & VMA_W) != 0 && cow == 0) f |= PTE_W;
+            if ((rwx & VMA_X) == 0) f |= PTE_NX;
+            *pte = pa | f | cow;
+        }
+    }
+    us_flush(us);
+    return 0;
+}
+
+uint64_t userspace_brk(userspace_t *us, uint64_t addr)
+{
+    user_vma_t *heap = NULL;
+
+    if (us == NULL || !us->in_use) return 0;
+    for (int i = 0; i < USER_VMA_MAX; i++) {
+        user_vma_t *v = &us->vma[i];
+        if (v->type == VMA_HEAP && v->len != 0) { heap = v; break; }
+    }
+    if (addr == 0) return us->brk;
+    if (addr < USER_HEAP_START || addr > USER_HEAP_MAX) return us->brk;
+    {
+        const uint64_t nb = (addr + 0xFFF) & ~0xFFFULL;
+        if (nb > USER_HEAP_MAX) return us->brk;
+        if (nb == us->brk) return nb;
+        if (nb > us->brk) {
+            if (heap != NULL) heap->len = nb - USER_HEAP_START;
+            else if (userspace_vma_add(us, VMA_HEAP, VMA_R | VMA_W,
+                                       USER_HEAP_START, nb - USER_HEAP_START) != 0)
+                return us->brk;
+            us->brk = nb;
+        } else {
+            for (uint64_t p = nb; p < us->brk; p += USER_PAGE) {
+                uint64_t *pte = us_pte(us, p, 0);
+                uint64_t e;
+                if (pte == NULL) continue;
+                e = *pte;
+                if ((e & PTE_P) == 0) continue;
+                {
+                    const uint64_t pa = e & PTE_ADDR_MASK;
+                    if (frame_unref(pa) == 0) moe_pmm_free(pa, 1);
+                }
+                *pte = 0;
+            }
+            if (heap != NULL) {
+                if (nb == USER_HEAP_START) {
+                    heap->type = VMA_FREE;
+                    heap->flags = 0;
+                    heap->start = 0;
+                    heap->len = 0;
+                } else {
+                    heap->len = nb - USER_HEAP_START;
+                }
+            }
+            us->brk = nb;
+            us_flush(us);
+        }
+    }
+    return us->brk;
 }
 
 /* ---------------- acceptance ---------------- */
@@ -355,48 +812,92 @@ static void st_report(const char *what, int ok)
 
 int userspace_selftest(void)
 {
-    userspace_t a, b;
+    userspace_t a, b, child;
+    uint64_t pa0;
+    uint64_t *pte;
+
     g_checks = 0;
     g_failed = 0;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    memset(&child, 0, sizeof(child));
 
     st_report("address space A created", userspace_create(&a) == 0);
     st_report("address space B created", userspace_create(&b) == 0);
-    st_report("both use the same user VA but different pages",
-              a.pml4 != b.pml4 && a.pages != b.pages && a.pt != b.pt);
+    st_report("both use USER_CODE_BASE with private tables",
+              a.pml4 != b.pml4 && a.pt != b.pt && a.pd != b.pd);
 
-    /* write different bytes into the two windows */
-    if (a.in_use && b.in_use) {
-        ((uint8_t *)(uintptr_t)a.page_pa[0])[0] = 0xA5;
-        ((uint8_t *)(uintptr_t)b.page_pa[0])[0] = 0x5A;
-        st_report("windows are physically distinct",
-                  ((uint8_t *)(uintptr_t)a.page_pa[0])[0] == 0xA5 &&
-                  ((uint8_t *)(uintptr_t)b.page_pa[0])[0] == 0x5A);
+    /* a VMA never allocates: the first write fault (the hook) does */
+    st_report("image segment starts without a physical page",
+              userspace_vma_find(&a, USER_CODE_BASE) != NULL &&
+              userspace_phys(&a, USER_CODE_BASE) == 0);
+    st_report("the first touch lazily allocates a zeroed page",
+              userspace_cow_fault(&a, USER_CODE_BASE) == 0);
+    pa0 = userspace_phys(&a, USER_CODE_BASE);
+    st_report("the allocated page is zeroed and recorded for the fork test",
+              pa0 != 0 &&
+              ((uint8_t *)(uintptr_t)(pa0 & ~0xFFFULL))[0] == 0 &&
+              a.page_pa[0] == (pa0 & ~0xFFFULL));
+
+    /* guards are outside every VMA */
+    st_report("the stack guard page has no VMA",
+              userspace_vma_find(&a, USER_STACK_LIMIT) == NULL);
+    st_report("the stack segment starts above the guard page",
+              userspace_vma_find(&a, USER_STACK_LIMIT + USER_PAGE_GUARD) != NULL);
+    st_report("the mmap top guard page has no VMA",
+              userspace_vma_find(&a, USER_MMAP_MAX) == NULL);
+
+    /* the kernel identity map is shared, only the window is private */
+    {
+        uint64_t *kern = (uint64_t *)(uintptr_t)kernel_pml4_pa();
+        uint64_t *kpdpt = (uint64_t *)(uintptr_t)(kern[0] & PTE_ADDR_MASK);
+        uint64_t *updpt = (uint64_t *)(uintptr_t)a.pdpt;
+        st_report("kernel identity map is visible from the user space",
+                  (updpt[0] & PTE_ADDR_MASK) == (kpdpt[0] & PTE_ADDR_MASK));
+        st_report("the private window PDPT slot differs from the kernel's",
+                  (updpt[USER_PDPT_INDEX] & PTE_ADDR_MASK) !=
+                  (kpdpt[USER_PDPT_INDEX] & PTE_ADDR_MASK));
     }
 
-    /* the kernel identity map must be shared so the kernel can keep running */
-    if (a.in_use) {
-        uint64_t *kern = (uint64_t *)(uintptr_t)kernel_pml4_pa();
-        uint64_t *pml4 = (uint64_t *)(uintptr_t)a.pml4;
-        /* slot 0 points at a private PDPT (so the window can be private), but that
-         * PDPT's own entries are copies of the kernel's identity map */
-        {
-            uint64_t *updpt = (uint64_t *)(uintptr_t)(pml4[0] & ~0xFFFULL);
-            uint64_t *kpdpt = (uint64_t *)(uintptr_t)(kern[0] & ~0xFFFULL);
-            st_report("kernel identity map is visible from the user address space",
-                      (updpt[0] & ~0xFFFULL) == (kpdpt[0] & ~0xFFFULL));
-        }
-        st_report("user window PDPT slot differs from the kernel's",
-                  ((uint64_t *)(uintptr_t)(pml4[0] & ~0xFFFULL))[USER_PDPT_INDEX] !=
-                  ((uint64_t *)(uintptr_t)(kern[0] & ~0xFFFULL))[USER_PDPT_INDEX]);
-        st_report("window PTE is user accessible",
-                  (((uint64_t *)(uintptr_t)a.pt)[0] & (PTE_P | PTE_U)) == (PTE_P | PTE_U));
-        st_report("window stack PTE is non-executable",
-                  (((uint64_t *)(uintptr_t)a.pt)[USERSPACE_CODE_PAGES] & PTE_NX) != 0);
+    /* distinct physical pages for the same VA in two spaces */
+    ((uint8_t *)(uintptr_t)a.page_pa[0])[0] = 0xA5;
+    if (userspace_cow_fault(&b, USER_CODE_BASE) == 0)
+        ((uint8_t *)(uintptr_t)b.page_pa[0])[0] = 0x5A;
+    st_report("windows are physically distinct",
+              ((uint8_t *)(uintptr_t)a.page_pa[0])[0] == 0xA5 &&
+              ((uint8_t *)(uintptr_t)b.page_pa[0])[0] == 0x5A);
+
+    /* fork: COW sharing, then a private copy on the fault */
+    st_report("COW fork succeeds", userspace_fork_create(&child, &a) == 0);
+    pte = us_pte(&a, USER_CODE_BASE, 0);
+    st_report("fork makes both mappings read-only and COW",
+              pte != NULL && (*pte & (PTE_P | PTE_W | PTE_COW)) == (PTE_P | PTE_COW));
+    st_report("the shared frame has two references",
+              userspace_frame_refs(a.page_pa[0]) == 2);
+    st_report("the child COW fault makes a private copy",
+              userspace_cow_fault(&child, USER_CODE_BASE) == 0 &&
+              child.page_pa[0] != a.page_pa[0]);
+    st_report("the parent frame dropped back to one reference",
+              userspace_frame_refs(a.page_pa[0]) == 1);
+    st_report("the parent COW fault reuses its own frame",
+              userspace_cow_fault(&a, USER_CODE_BASE) == 0 &&
+              a.page_pa[0] == pa0);
+
+    /* unmapping hands the frame back to the PMM (and only the range) */
+    {
+        const uint64_t free_before = moe_pmm_free_count();
+        (void)userspace_unmap(&a, USER_CODE_BASE, USER_PAGE);
+        st_report("munmap returns the frame to the PMM",
+                  moe_pmm_free_count() == free_before + 1);
+        st_report("munmap clears the PTE but keeps the rest of the segment",
+                  userspace_phys(&a, USER_CODE_BASE) == 0 &&
+                  userspace_vma_find(&a, USER_CODE_BASE + USER_PAGE) != NULL);
     }
 
     userspace_destroy(&a);
     userspace_destroy(&b);
-    st_report("address spaces released", !a.in_use && !b.in_use);
+    userspace_destroy(&child);
+    st_report("address spaces released", !a.in_use && !b.in_use && !child.in_use);
 
     console_printf("userspace selftest: RESULT %s (%u/%u)\n",
                    (g_failed == 0) ? "PASS" : "FAIL",
