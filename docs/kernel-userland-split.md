@@ -9,7 +9,7 @@
 | 项 | 现实 |
 |---|---|
 | GUI | `rust/suture-gui`（8902 行，ring 0，直接调内核 C 符号）+ `kernel/gui/*`（C 桌面 `startgui-classic`），占 `kernel.elf` ≈44% |
-| 系统调用 | 26 个（Linux 编号），缺 stat/lseek/dup/pipe2/wait4/clone/ioctl/... |
+| 系统调用 | `syscall.c` 26 个 + `syscalls2.c` 另注册 17 个（stat/fstat/lstat/lseek/dup/dup2/dup3/ioctl/openat/fstatat/statx/statfs/wait4/pipe/pipe2/clone/vfork）。**真缺**：pread64/pwrite64(17/18)、epoll(213/232/233)、prctl；**ioctl 只有 tty**，设备派发是本轮新增的 `dev_io_*` 前门 |
 | 用户内存 | `loader.c` 静态 `user_page_pool[256][512]` = **1 MiB 永不增长** |
 | 用户地址空间 | 固定 16 页窗口 @ `0x40000000`（代码 8 页 + 栈 8 页），无 VMA、无懒分配、无 guard |
 | 调度 | 非抢占（定时器只置 `g_need_resched`），`poll` 忙等自旋，16 任务 / 32 fd |
@@ -55,6 +55,11 @@
 - **W^X**：栈与堆 `PTE_NX`；代码段不可写。`mprotect` 不能把页同时设成 W+X。
 - 物理页来源从 `loader_alloc_page()`（1 MiB 静态池）改成 `moe_pmm_alloc()`；
   `munmap`/进程退出归还 PMM 并**清空 VMA**。COW 页用引用计数，归零才还。
+
+**三个必须一并修的既有缺陷**（`docs/audit-unfinished.md:80-94`，已实测确认）：
+1. `sys_brk` 的 `old == 0` 分支会把 VA 0 起按 `U=1` 映射 —— 等于把内核恒等映射的低地址页交给用户态写；brk 起始必须从 `USER_HEAP_START` 算。
+2. `user_brk[SCHED_MAX_TASKS]` 在 `tid == -1`（内核上下文调用）时越界写，要用 `fd_slot()` 同款的 tid 夹取。
+3. `arch/x86_64/mmu.c:35` `mmu_page_pool[8192]` 是 `uint64_t` 数组 = **64 KiB = 16 个页表页**，映射 64 MiB（=16 个 PD + 4096 个 PTE 页）会立刻耗尽；页表页必须改从 PMM 取（保留静态池作早期引导用）。
 
 ## 4. 内核对用户态的 ABI 增量
 
@@ -150,3 +155,20 @@ SutureOS 本体是 **GPL-3.0**。因此 `C:\Users\fanqi\Desktop\自研操作系�
 **GPL-2.0-only 与 AGPL-3.0 只能读不能拷**（hudos、DragonOS、Utopia、Reedx、Nilix、UniOS）。
 移植必须在 `docs/provenance.md` 登记：上游仓库 URL、作者、许可、接入版本、改了哪些地方。
 自写优先；移植只用于"这块别人已经做对且比我们强"的地方（musl、evdev 键码表、box-blur）。
+
+### 8.1 已核实的可移植候选（2026-12-11 实读 LICENSE + 本地代码量级）
+
+| 类别 | 候选 | 许可 | 用法 |
+|---|---|---|---|
+| VMA / mmap | `自研操作系统/Lnxrm/kernel/mm/vma.c` + `include/mm/vma.h` + `kernel/core/syscall.c` 的 mmap/munmap 段 | Apache-2.0 | **移植骨架**：VMA 表 + 自顶向下 gap 扫描 + munmap 逐页归还 + split |
+| VMA 备选 | `Uinxed-Kernel/kernel/syscall/mmap.c`（vm_area 链表 + 设备/memfd 后端 + mremap） | Apache-2.0 | 功能最全，耦合 `mmap_lock`/`process_t`，可作参考 |
+| fbdev | `Uinxed-Kernel/drivers/gpu/fbdev/video.c`（含 `video_fb_mmap`） | Apache-2.0 | **移植骨架**：Uinxed 是唯一"fb0 + mmap 都真实现"的候选；SutureOS 需另加单持有者/PWT+PCD/模式只读 |
+| fbdev 参考 | `CoolPotOS/src/driver/fb.c`、`TextOS/src/kernel/dev/fbdev.c` | MIT | 只有 ioctl / 设备节点注册的最小写法 |
+| evdev + 键码表 | `SpiritFoxOS/recovered/graphics/input/{keyboard.c,evdev.c,input_core.c}` | GPL-3.0 | **移植键码表**（128 项 set-1 + E0 扩展）与"每客户端独立事件环"语义 |
+| 用户态消费端参考 | `MayOS/.../linux/desktop.c`（open fb0 → mmap → poll evdev → read input_event） | MIT | M2 合成器的最小闭环样本 |
+| 用户态 WM 结构 | `VimtuOS/user/wm/{wm.c,wmpanel.c}`（ring3 独占全屏 + shm 背景快照 + 拖拽） | GPL-3.0 | **只借结构不借像素**（外观红线） |
+| musl 构建 | `HanOS/3rdparty/musl/{build.sh,syscall_arch.h}`（musl 1.2.5 覆盖两文件法） | MIT | 首选模板（Windows 可用） |
+| musl 实测树 | `VimtuOS/third_party/musl`（2699 文件 + `config.mak` + `musl_archive_win.py` + 4 GiB 重定位踩坑记录） | musl MIT | **Windows+clang 下唯一有实证的路线**；musl 侧只给 `libc.a`，`_start` 用我们自己的 `crt0.S` |
+
+**不可移植**（许可不兼容，已实读）：DragonOS / Utopia / Utopia-2024 / Reedx-Kernel / HunDunOS = GPL-2.0-only；hudos 无 LICENSE 文件（README 写 GPLv2，授权链不完整）；UniOS / Nilix = AGPL-3.0；KunOS/QNOS/C-UnknownOS/SaylterOS/aether-naos/GrapeOS-Course/FunsOS 无 LICENSE 文件。
+
