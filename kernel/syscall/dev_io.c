@@ -386,5 +386,10 @@ int dev_io_poll(int fd, uint16_t events)
     (void)events;
     if (d == NULL) return 0;
     if (d->kind == DEV_KIND_FB) return UNIX_POLLOUT;
+    /* poll() MUST drain the 8042 first: events are produced by dev_pump_inputs()
+     * (read() calls it too), so without this a user program that only polls
+     * never sees a keystroke or a mouse move - the ring-3 desktop's cursor
+     * stayed frozen at 512,384 until this was fixed. */
+    dev_pump_inputs();
     return evdev_poll(d->opener) ? UNIX_POLLIN : 0;
 }

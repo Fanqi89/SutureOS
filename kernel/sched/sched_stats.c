@@ -63,8 +63,12 @@ void sched_stats_on_wakeup(void)
 void sched_stats_on_block(const char *reason, uint64_t timeout_ms, int in_proc)
 {
     g_stats.blocks++;
-    console_printf("[sched] block reason=%s timeout_ms=%llu in_proc=%d\n",
-                   reason ? reason : "?", timeout_ms, in_proc);
+    /* Hot path: a 20 ms poll sleep would print 50 lines/s and turn the serial
+     * log into megabytes (it did: 235 KB in one desktop session). Only every
+     * 256th block is narrated; the counters below stay exact. */
+    if ((g_stats.blocks & 0xFFu) == 1u)
+        console_printf("[sched] block reason=%s timeout_ms=%llu in_proc=%d\n",
+                       reason ? reason : "?", timeout_ms, in_proc);
 }
 
 void sched_stats_on_unblock(const char *reason, int rc, uint64_t elapsed_ms)
@@ -72,16 +76,23 @@ void sched_stats_on_unblock(const char *reason, int rc, uint64_t elapsed_ms)
     if (rc != 0) g_stats.blocks_timeout++;
     g_stats.block_ms_sum += elapsed_ms;
     if (elapsed_ms > g_stats.block_ms_max) g_stats.block_ms_max = elapsed_ms;
-    console_printf("[sched] wake reason=%s status=%s after_ms=%llu idle_ticks=%llu\n",
-                   reason ? reason : "?", rc == 0 ? "ok" : "timeout", elapsed_ms,
+    if ((g_stats.blocks & 0xFFu) == 1u)
+        console_printf("[sched] wake reason=%s status=%s after_ms=%llu idle_ticks=%llu\n",
+                       reason ? reason : "?", rc == 0 ? "ok" : "timeout", elapsed_ms,
                    g_stats.idle_ticks);
     /* A completed sleep is the one moment where the counters are guaranteed to
      * have moved, so this is where the acceptance gets its readable dump (it is
      * called from a syscall context, never from the ISR). */
-    sched_stats_report();
-    {
-        extern void proc_stats_report(void) __attribute__((weak));
-        if (proc_stats_report != (void (*)(void))0) proc_stats_report();
+    /* Same hot-path rule as above: a wake happens every poll timeout (20 ms),
+     * so dumping the whole block here produced ~50 multi-line dumps per second
+     * (184 KB of serial log in one desktop session). Narrate every 256th wake;
+     * `schedstat` still prints everything on demand. */
+    if ((g_stats.blocks & 0xFFu) == 1u) {
+        sched_stats_report();
+        {
+            extern void proc_stats_report(void) __attribute__((weak));
+            if (proc_stats_report != (void (*)(void))0) proc_stats_report();
+        }
     }
 }
 
