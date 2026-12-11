@@ -102,9 +102,35 @@ GPL-3.0 聚合兼容；MPL-2.0 文件保持文件级协议；Haribote 谱系文�
 - 潜在 bug 消解记录：SpiritFoxOS slab 双 free 判定反向、Lemis heap 合并失效、
   MoeOS page.rs alloc 窗口漏尾/越界——三处上游缺陷在移植版修复并在自检覆盖。
 
-## 5. 阶段规划
+## 5. 阶段规划（2026-12-11 更新）
 
-- **Phase-1（当前）**：可启动 + 14 模块自检全绿 + 静态符号扫描通过。
-- **Phase-2**：开中断（VimtuOS IDT → MOOS 分发 → NAOS IOAPIC 路由 →
-  HanOS HPET 时钟），时钟驱动调度。
-- **Phase-3+**：见 README 路线图。
+> 下面 §1–§4 记录的是**缝合期**（v0.1–v0.30）的分层与取材决策，仍然有效；
+> 但 §5 原来写的「Phase-1（当前）」早已过期，以本节为准。
+
+### 5.1 现在的实际形态（v0.72.0-alpha）
+
+- **引导**：自写 64 位 BIOS 链（MBR + stage2）与 Limine 共用同一个 `kernel.elf`；
+  安装盘走 Limine（MBR 分区 + FAT32 + `/kernel.elf` + `/limine.conf`）。
+- **内核**：`kernel/` 下 VFS（FAT32/ext2/squashfs/iso9660/ramfs/procfs/sysfs）、
+  网络（RTL8139/e1000 + IPv4/UDP/TCP/DHCP/DNS）、存储（ATA/AHCI/NVMe/VirtIO/USB）、
+  音频（AC'97/HDA/SB16）、显示（fbcon/终端、vmsvga/virtio-gpu）、
+  IPC（pipe/unix socket/memfd/SCM_RIGHTS/wayland 子集）、调度（eevdf + 协作进程）、
+  安全（userdb/PBKDF2/sudo）。
+- **GUI**：`rust/suture-gui`（no_std Rust，软光栅器 + 合成器 + 外壳）**仍然跑在 ring 0**，
+  由 `startgui` 启动；`kernel/gui/*` 的 C 桌面保留为 `startgui-classic`。
+  外观基线 `docs/baseline/base_gui.png` / `base_gui_classic.png` 是冻结判据。
+- **用户态**：内建 blob（`run <name>`，≤32 KiB，固定 VA `0x40000000`）；
+  `int 0x80`/`syscall` 两个入口，Linux 编号 syscall 分三批注册；
+  `unix socketpair / poll / memfd + MAP_SHARED / SCM_RIGHTS` 已从 ring 3 验收通过；
+  盘上 ELF 加载**未接通**。
+
+### 5.2 正在做的下一步（v0.73 起）
+
+把 GUI 从内核移到用户态，内核收缩成 Linux 式边界。契约、地址空间布局、ABI 与门禁见：
+
+- [kernel-userland-split.md](kernel-userland-split.md) —— 拆分总纲、里程碑 M1–M4、工作包与文件所有权
+- [kernel-abi.md](kernel-abi.md) —— 冻结的启动契约 / 地址空间 / syscall 面 / 设备 ABI / 错误码
+
+M1（v0.73）先补齐用户态 GUI 的五个物理前提：现代进程地址空间（VMA + 懒分配 + guard）、
+真阻塞与定时器抢占、`/dev/fb0`、`/dev/input/event0`、盘上 ELF；**GUI 外观零变化**。
+
