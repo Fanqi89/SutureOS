@@ -250,6 +250,14 @@ static void dev_pump_inputs(void)
     /* mbos_kbd_poll() drains the shared 8042 buffer and forwards aux (mouse)
      * bytes to the mouse decoder, so this one loop feeds both devices. */
     while ((sc = mbos_kbd_poll()) >= 0 && guard++ < 64) {
+        /* Every byte taken from the 8042 MUST also go through the decoder:
+         * mbos_kbd_decode() publishes it to the wl_keyboard mirror that
+         * kernel/ipc/wl_server.c drains with mbos_kbd_mirror_pop().  Without
+         * this the dev pump would silently swallow key events whenever a ring-3
+         * program reads /dev/input/event0 (e.g. the M2 desktop), and the
+         * Wayland server would see an empty keyboard stream.  The decoded
+         * character is discarded on purpose: this pump is not a console. */
+        (void)mbos_kbd_decode((uint8_t)sc);
         evdev_push_scancode((uint8_t)sc);
     }
     mbos_mouse_poll();
