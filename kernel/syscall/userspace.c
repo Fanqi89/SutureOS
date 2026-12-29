@@ -776,32 +776,42 @@ uint64_t userspace_brk(userspace_t *us, uint64_t addr)
         if (nb > USER_HEAP_MAX) return us->brk;
         if (nb == us->brk) return nb;
         if (nb > us->brk) {
-            if (heap != NULL) heap->len = nb - USER_HEAP_START;
-            else if (userspace_vma_add(us, VMA_HEAP, VMA_R | VMA_W,
-                                       USER_HEAP_START, nb - USER_HEAP_START) != 0)
+            if (heap != NULL) {
+                /* The heap segment may no longer start at USER_HEAP_START: a
+                 * MAP_FIXED over its first page (musl's mallocng guard) split
+                 * it. Extend from the segment's real end and never overlap. */
+                const uint64_t he = heap->start + heap->len;
+                if (nb > he) {
+                    if (vma_overlaps(us, he, nb - he)) return us->brk;
+                    heap->len = nb - heap->start;
+                }
+            } else if (userspace_vma_add(us, VMA_HEAP, VMA_R | VMA_W,
+                                         us->brk, nb - us->brk) != 0) {
                 return us->brk;
+            }
             us->brk = nb;
         } else {
-            for (uint64_t p = nb; p < us->brk; p += USER_PAGE) {
-                uint64_t *pte = us_pte(us, p, 0);
-                uint64_t e;
-                if (pte == NULL) continue;
-                e = *pte;
-                if ((e & PTE_P) == 0) continue;
-                {
-                    const uint64_t pa = e & PTE_ADDR_MASK;
-                    if (frame_unref(pa) == 0) moe_pmm_free(pa, 1);
-                }
-                *pte = 0;
-            }
             if (heap != NULL) {
-                if (nb == USER_HEAP_START) {
+                const uint64_t from = (nb > heap->start) ? nb : heap->start;
+                for (uint64_t p = from; p < us->brk; p += USER_PAGE) {
+                    uint64_t *pte = us_pte(us, p, 0);
+                    uint64_t e;
+                    if (pte == NULL) continue;
+                    e = *pte;
+                    if ((e & PTE_P) == 0) continue;
+                    {
+                        const uint64_t pa = e & PTE_ADDR_MASK;
+                        if (frame_unref(pa) == 0) moe_pmm_free(pa, 1);
+                    }
+                    *pte = 0;
+                }
+                if (nb <= heap->start) {
                     heap->type = VMA_FREE;
                     heap->flags = 0;
                     heap->start = 0;
                     heap->len = 0;
                 } else {
-                    heap->len = nb - USER_HEAP_START;
+                    heap->len = nb - heap->start;
                 }
             }
             us->brk = nb;

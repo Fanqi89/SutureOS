@@ -213,3 +213,16 @@ Total global symbols: **1381** — **0 collisions** (verified by `tests/symbol-s
 - **SutureOS copies**: Modified copies under `C:\Users\fanqi\Desktop\缝合怪系统\kernel\*` and `arch\*`
 - **Patches documented**: Each port file header lists upstream source, license, and changes made
 - **Git history**: Will track SutureOS modifications only; upstream referenced via provenance matrix
+
+---
+
+## v0.73.0-alpha (M1: kernel/userland split)
+
+| Item | Upstream | Author | Licence | Version taken | What we actually used |
+|---|---|---|---|---|---|
+| musl static libc | https://musl.libc.org (tree mirrored from VimtuOS third_party/musl) | Rich Felker et al. | MIT (tools/musl/src/COPYRIGHT kept verbatim) | 1.2.5 | Unmodified sources + our own user/lib/musl_crt0.S and Windows build script |
+| evdev keycode table | Linux UAPI values (public ABI knowledge) | - | - | - | Hand-written from the published key numbers; **no third-party code copied** |
+| /dev/fb0 model | Linux fbdev ABI (public) | - | - | - | Hand-written; Uinxed-Kernel( Apache-2.0 ) and SpiritFoxOS( GPL-3.0 ) were read, judged not worth grafting, no code taken |
+| VMA / mmap design | Lnxrm (Apache-2.0) read for the gap-scan + munmap-reclaim shape | Lnxrm authors | Apache-2.0 | - | **Design reference only**; kernel/syscall/userspace.c is written from scratch for this kernel |
+
+Not ported on purpose (licence or fit): DragonOS/Utopia/Reedx/HunDunOS (GPL-2.0-only), hudos (no LICENSE file), UniOS/Nilix (AGPL-3.0).

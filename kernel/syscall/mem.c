@@ -31,6 +31,7 @@
 #define MAP_ANONYMOUS 0x20
 #define MAP_PRIVATE   0x02
 #define MAP_SHARED_   0x01
+#define MAP_FIXED     0x10
 #define PROT_READ     0x1
 #define PROT_WRITE    0x2
 #define PROT_EXEC     0x4
@@ -93,6 +94,32 @@ uint64_t sys_memfd_create(uint64_t name, uint64_t flags,
     }
 }
 
+/* Is [va, va+len) a legal place for an mmap?  A caller may name an address
+ * itself (musl maps its TLS at the heap base returned by brk(0)), so the data
+ * regions are accepted as well as the dedicated mmap window.  The stack, its
+ * guard and anything outside the user half are refused. */
+static int mmap_addr_ok(uint64_t va, uint64_t len)
+{
+    if (va == 0 || len == 0) return 0;
+    if (va + len < va) return 0;                       /* wrap */
+    if ((va & 0xFFFULL) != 0) return 0;
+    if (va >= USER_STACK_LIMIT) return 0;              /* stack + guard */
+    if (va + len > USER_STACK_LIMIT) return 0;
+    return 1;
+}
+/* MAP_FIXED: the caller names the exact address and Linux semantics say
+ * the old mappings there are replaced. Unmap the pages (freeing their
+ * frames) and drop the old VMA records, so the VMA add below sees free
+ * space. musl's mallocng does exactly this: brk() grows the heap, then it
+ * maps a PROT_NONE guard page over the first heap page with
+ * MAP_FIXED|MAP_ANONYMOUS. */
+static int mmap_fixed_prepare(userspace_t *us, uint64_t va, uint64_t len)
+{
+    if ((va & 0xFFFULL) != 0) return -EINVAL_;
+    if (!mmap_addr_ok(va, len)) return -ENOMEM_;
+    return userspace_unmap(us, va, len);
+}
+
 uint64_t sys_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                   uint64_t flags, uint64_t fd, uint64_t offset)
 {
@@ -113,9 +140,18 @@ uint64_t sys_mmap(uint64_t addr, uint64_t len, uint64_t prot,
             /* the old contract: anonymous mappings are private */
             uint64_t va;
             if ((flags & MAP_PRIVATE) == 0) return (uint64_t)-EINVAL_;
-            va = (addr != 0) ? (addr & ~0xFFFULL) : userspace_alloc_mmap(us, len);
-            if (va == 0 || va < USER_MMAP_START || va + len > USER_MMAP_MAX)
-                return (uint64_t)-ENOMEM_;
+            if ((flags & MAP_FIXED) != 0) {
+                /* Linux: MAP_FIXED needs an explicit page-aligned address
+                 * and replaces whatever was mapped there. */
+                int rc;
+                if (addr == 0) return (uint64_t)-EINVAL_;
+                va = addr;
+                rc = mmap_fixed_prepare(us, va, len);
+                if (rc != 0) return (uint64_t)(int64_t)rc;
+            } else {
+                va = (addr != 0) ? (addr & ~0xFFFULL) : userspace_alloc_mmap(us, len);
+                if (!mmap_addr_ok(va, len)) return (uint64_t)-ENOMEM_;
+            }
             if (userspace_vma_add(us, VMA_MMAP, rwx, va, len) != 0)
                 return (uint64_t)-ENOMEM_;
             /* Lazy: no page is allocated here - the first touch #PF does it. */
@@ -136,10 +172,18 @@ uint64_t sys_mmap(uint64_t addr, uint64_t len, uint64_t prot,
         if (!memfd_is_fd((int)fd)) return (uint64_t)-EINVAL_;
         if (len > (uint64_t)memfd_size((int)fd)) return (uint64_t)-EINVAL_;
         {
-            const uint64_t va = (addr != 0) ? (addr & ~0xFFFULL)
-                                           : userspace_alloc_mmap(us, len);
-            if (va == 0 || va < USER_MMAP_START || va + len > USER_MMAP_MAX)
-                return (uint64_t)-ENOMEM_;
+            uint64_t va;
+            if ((flags & MAP_FIXED) != 0) {
+                int rc;
+                if (addr == 0) return (uint64_t)-EINVAL_;
+                va = addr;
+                rc = mmap_fixed_prepare(us, va, len);
+                if (rc != 0) return (uint64_t)(int64_t)rc;
+            } else {
+                va = (addr != 0) ? (addr & ~0xFFFULL)
+                                 : userspace_alloc_mmap(us, len);
+                if (!mmap_addr_ok(va, len)) return (uint64_t)-ENOMEM_;
+            }
             if (userspace_vma_add(us, VMA_MEMFD, rwx, va, len) != 0)
                 return (uint64_t)-ENOMEM_;
             /* The tables must come from the process's PMM-backed chain before

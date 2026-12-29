@@ -54,7 +54,6 @@ uint64_t syscall_dispatch_c(user_context_t *ctx)
     }
     ret = syscall_table[nr](ctx->rdi, ctx->rsi, ctx->rdx,
                             ctx->r10, ctx->r8, ctx->r9);
-
     /* Signal delivery point: Linux delivers pending signals when returning to
      * user mode, and a syscall exit is the only place this kernel has that. The
      * handler rewrites ctx->rip/rsp, so it must run after the return value is

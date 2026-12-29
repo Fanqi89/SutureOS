@@ -72,6 +72,9 @@ sha256，任何人拿到标签就能核对下载到的文件。
 #    include/sutureos/version.h  ->  SUTUREOS_VERSION_MINOR / PATCH / PRE
 
 # 2) 构建 + 跑验收
+# v0.73+ FIRST: musl libc.a is a gitignored build artefact; a clean checkout
+# fails scripts/build.py with an explicit message until this runs.
+py -3 tools\\musl\\build_musl_win.py
 py -3 scripts\build.py
 py -3 scripts\build_iso.py
 

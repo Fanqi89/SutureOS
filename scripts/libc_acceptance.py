@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,13 +43,28 @@ def fixture():
         shutil.copy2(src, dst)
 
 
-def run_qemu(keys, log_name, after=8, boot_wait=55, key_delay=700):
+def run_qemu(keys, log_name, after=8, boot_wait=90, key_delay=700):
     log_path = os.path.join(BUILD, log_name)
     if os.path.exists(log_path):
         os.remove(log_path)
     with open(ARGS, 'w', encoding='ascii', newline='') as fh:
         fh.write('-cdrom build/sutureos.iso -boot d -smp 2 -no-reboot -no-shutdown '
                  '-drive id=adisk,file=build/fat32_ata.img,format=raw,if=ide\n')
+    # v0.73: the boot got longer (W1/W3/W5 + musl), so a fixed sleep before
+    # typing can fire while the kernel is still starting and the whole key
+    # burst is dropped (observed: log ends at the prompt with no commands).
+    # Wait for the shell prompt in the log, then add a settle margin.
+    deadline = time.time() + boot_wait + 60
+    while time.time() < deadline:
+        try:
+            with open(log_path, encoding='utf-8', errors='replace') as fh:
+                if 'sutureos#' in fh.read():
+                    break
+        except OSError:
+            pass
+        time.sleep(1.0)
+    time.sleep(3.0)
+
     subprocess.run(['powershell', '-NoProfile', '-File',
                     os.path.join(ROOT, 'scripts', 'qemu_boot.ps1'),
                     '-SerialLog', 'build/' + log_name,
@@ -88,7 +104,7 @@ def main():
     # 700 ms/key cadence is the discipline the other SutureOS gates use.
     log_a = run_qemu(send_keys('run muslhello') + ['ret']
                      + send_keys('run musltest') + ['ret'],
-                     'serial_libc_musl.log', after=25)
+                     'serial_libc_musl.log', after=45)
     log_b = run_qemu(send_keys('run hello') + ['ret']
                      + send_keys('ls /mnt/fat') + ['ret'],
                      'serial_libc_regress.log', after=10)
@@ -125,8 +141,10 @@ def main():
         ('prlimit64 answers RLIM_INFINITY', 'prlimit nofile cur=18446744073709551615' in log),
         ('epoll: readiness mapping + control plane + timeout',
          '[musltest] epoll(fd+ctl+timeout) ok' in log),
-        ('no fake AF_UNIX readiness claim (socketpair fds are printed)',
-         'epoll note: socketpair fds=3,3' in log),
+        ('AF_UNIX socketpair returns two distinct fds (W2 fix)',
+         re.search(r'\[musltest\] epoll note: socketpair fds=(\d+),(\d+)', log) is not None
+         and (lambda m: m.group(1) != m.group(2))(
+             re.search(r'\[musltest\] epoll note: socketpair fds=(\d+),(\d+)', log))),
         ('prctl set/get name', '[musltest] prctl ok' in log),
         ('rseq is honestly -ENOSYS (-38)', 'rseq=-38' in log),
         ('set_robust_list accepted (not stored)', 'set_robust_list=0' in log),

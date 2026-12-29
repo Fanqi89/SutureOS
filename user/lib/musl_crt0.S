@@ -131,6 +131,11 @@ _start:
     xorq    %rcx, %rcx
     xorq    %r8, %r8
     xorq    %r9, %r9
+    /* SysV: rsp must be 16-byte aligned at the call so the callee sees
+     * rsp%16==8 with the return address pushed. musl's __libc_start_main
+     * and printf use movaps; without this the first movaps faulted at 0x0
+     * (err=0x5) and muslhello exited 142 right after stage1 (v0.73). */
+    andq    $-16, %rsp
     call    __libc_start_main
 
     /* musl's exit() never returns; if it somehow does, stop instead of running
