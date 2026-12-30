@@ -29,7 +29,6 @@ int el0_grant_range(uint64_t start, uint64_t len)
     el0_ranges[el0_range_cnt].start = start;
     el0_ranges[el0_range_cnt].len = len;
     el0_range_cnt++;
-    return 0;
 }
 
 /* v0.58.0: a buffer does not have to live inside the granted image window to be
@@ -87,5 +86,21 @@ int el0_str_ok(const char *str)
         }
         return 0;  /* 没找到 \0 */
     }
-    return 0;
+    /* v0.74 (M3): a disk ELF is mapped far beyond the legacy 64 KiB grant
+     * window (the ring-3 desktop shell's .rodata alone is past 0x40010000), and
+     * brk/mmap buffers live outside it too.  el0_ptr_ok() already falls back
+     * to the live page tables for exactly that reason; without the same
+     * fallback here every syscall taking a path (open, stat, execve...) failed
+     * with -1 for the ELF shell ("[gui-shell] ring3: no /dev/fb0 (fd=-1)").
+     * Walk the string page by page, accepting only present+user pages, and
+     * cap the scan so an unterminated string costs at most one page check per
+     * 4 KiB. */
+    {
+        uint64_t p = (uint64_t)(uintptr_t)str;
+        for (uint32_t i = 0; i < 4096u; i++) {
+            if ((i & 0xFFFull) == 0 && !el0_user_pages_ok(p + i, 1)) return 0;
+            if (*(volatile char *)(p + i) == '\0') return 1;
+        }
+        return 0;
+    }
 }

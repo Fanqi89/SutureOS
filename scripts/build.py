@@ -619,6 +619,17 @@ def main():
                 print("Rust GUI extraction failed: %r" % exc)
                 gui_objs = []
 
+    # ---- ring-3 desktop shell (M3, v0.74) ---------------------------------
+    # Link the very same Rust GUI objects (plus the user libc and shim) into a
+    # disk ELF at 0x40000000 so `startgui-user` (and, once validated, startgui)
+    # can run the desktop shell as a ring-3 process.
+    if gui_objs:
+        print("Building ring-3 desktop shell (guishell ELF)...")
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "build_guishell.py")])
+        if r.returncode != 0:
+            print("guishell ELF build FAILED")
+            return 1
+
     # Link
     elf = BUILD / "kernel.elf"
     if rust_obj is not None:

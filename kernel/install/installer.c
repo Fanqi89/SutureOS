@@ -608,6 +608,24 @@ static int inst_install(int drive, const char *root_pw,
     if (inst_copy_file(src, "/mnt/target/limine-bios.sys", &bytes) != 0) return -1;
     console_printf("[install]   /limine-bios.sys = %llu bytes\n", bytes);
 
+    /* v0.74 (M3): the ring-3 desktop shell ELF.  startgui runs it from the
+     * system volume (user/guishell + scripts/build_guishell.py); an installed
+     * system without it still boots and falls back to the in-kernel runner. */
+    {
+        static const char *const guishell_names[] = {
+            "GUISHELL", "guishell", "system/bin/guishell", "SYSTEM/BIN/GUISHELL"
+        };
+        if (inst_find_source(iso, guishell_names,
+                             (uint32_t)(sizeof(guishell_names) / sizeof(guishell_names[0])),
+                             src, sizeof(src)) == 0) {
+            inst_puts("[install] copying GUISHELL (ring-3 desktop shell) ...\n");
+            if (inst_copy_file(src, "/mnt/target/GUISHELL", &bytes) != 0) return -1;
+            console_printf("[install]   /GUISHELL = %llu bytes\n", bytes);
+        } else {
+            inst_puts("[install] GUISHELL not on the medium (startgui will fall back to the in-kernel runner)\n");
+        }
+    }
+
     if (inst_write_text("/mnt/target/limine.conf", k_limine_conf) != 0) return -1;
 
     /* 5. marker + accounts */
@@ -807,6 +825,22 @@ int installer_upgrade(void) {
                        src, bytes);
     } else {
         inst_puts("[upgrade]   limine-bios.sys not on the medium (kept the old one)\n");
+    }
+
+    /* 2b) v0.74 (M3): the ring-3 desktop shell ELF (system file, overwritten) */
+    {
+        static const char *const gs_names[] = {
+            "GUISHELL", "guishell", "system/bin/guishell", "SYSTEM/BIN/GUISHELL"
+        };
+        if (inst_find_source(iso_mount, gs_names,
+                             (uint32_t)(sizeof(gs_names) / sizeof(gs_names[0])),
+                             src, sizeof(src)) == 0) {
+            uint64_t bytes = 0;
+            if (inst_copy_file(src, "/mnt/upg/GUISHELL", &bytes) != 0) goto fail;
+            console_printf("[upgrade]   /GUISHELL <- %s (%llu bytes)\n", src, bytes);
+        } else {
+            inst_puts("[upgrade]   GUISHELL not on the medium (kept the old desktop shell)\n");
+        }
     }
 
     /* 3) limine.conf - regenerate so the boot entry is always the current one */

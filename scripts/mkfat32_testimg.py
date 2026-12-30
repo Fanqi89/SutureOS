@@ -442,16 +442,29 @@ def main():
     bmp = make_bmp()
     qoi = make_qoi()
 
-    img, fat_sz, clusters = build_image({
+    files = {
         "HELLO.TXT": hello,
         "README.TXT": readme,
         "HELLO.DEB": deb,
         "IMG.BMP": bmp,
         "IMG.QOI": qoi,
-    })
-    found = verify_image(img, {"HELLO.TXT": hello, "README.TXT": readme,
-                               "HELLO.DEB": deb,
-                               "IMG.BMP": bmp, "IMG.QOI": qoi})
+    }
+    # M3 (v0.74): the ring-3 desktop shell ELF.  It is optional for the host
+    # tool so trees without a Rust toolchain still build a valid test volume;
+    # every GUI gate rebuilds this image and therefore picks up the current ELF.
+    guishell = None
+    gs_path = os.path.join(OUT_DIR, "system_bin", "guishell")
+    if os.path.exists(gs_path):
+        with open(gs_path, "rb") as fh:
+            guishell = fh.read()
+        files["GUISHELL"] = guishell
+    img, fat_sz, clusters = build_image(files)
+    expect = {"HELLO.TXT": hello, "README.TXT": readme,
+              "HELLO.DEB": deb,
+              "IMG.BMP": bmp, "IMG.QOI": qoi}
+    if guishell is not None:
+        expect["GUISHELL"] = guishell
+    found = verify_image(img, expect)
 
     with open(IMG_PATH, "wb") as f:
         f.write(img)
@@ -460,6 +473,10 @@ def main():
     print(f"  fat size  : {fat_sz} sectors x2 (mirrored, verified equal)")
     print(f"  root files: {', '.join(sorted(found))}")
     print(f"  image fixtures: IMG.BMP {len(bmp)}B, IMG.QOI {len(qoi)}B")
+    if guishell is not None:
+        print(f"  guishell ELF : GUISHELL {len(guishell)} bytes (ring-3 desktop shell)")
+    else:
+        print("  guishell ELF : not built (startgui-user needs it; kernel startgui still works)")
     print(f"hello.deb   : {len(deb)} bytes (ar + control.tar.gz + data.tar.gz)")
     print("host-side verification: PASS")
 

@@ -14,6 +14,7 @@
 #include "virtio_gpu.h" /* vga2d: virtio-gpu 2D scanout backend (opt-in only) */
 #include "usb_hid.h"  /* usbinfo: EHCI boot keyboard/mouse + hot-plug rescan */
 #include "vmsvga.h"     /* vmsvga: VMware SVGA II 2D backend (opt-in only) */
+#include "vfs.h"        /* v0.74 (M3): startgui checks for the ring-3 shell ELF */
 #include <stitch/types.h>
 #include <stitch/string.h>
 #include <stitch/stdarg.h>
@@ -126,6 +127,7 @@ static const struct shell_cmd g_commands[] = {
     {"reboot",  shell_cmd_reboot,  "Reboot the system"},
     {"shutdown",shell_cmd_shutdown,"Shutdown the system"},
     {"startgui",shell_cmd_startgui,"Start the SutureOS desktop (Rust shell; 'startgui classic' = C desktop)"},
+    {"startgui-user",shell_cmd_startgui_user,"Start the desktop shell as a ring-3 process (M3 prototype: /mnt/fat/GUISHELL)"},
     {"startgui-classic",shell_cmd_startgui_classic,"Start the original C desktop (legacy, used by its own tests)"},
     {"guislint",shell_cmd_guislint,"Render one Slint prototype frame (Stage 0, ESC returns)"},
     {"guishell",shell_cmd_guishell,"Desktop shell prototype: windows + taskbar + start menu (ESC returns)"},
@@ -693,7 +695,23 @@ int shell_cmd_startgui(int argc, char **argv) {
     }
     shell_scroll_message("Starting SutureOS desktop...");
     console_screen_enable(0);
-    const int r = slint_gui_run_shell();
+    int r;
+    {
+        /* v0.74 (M3, ring-3 desktop): the desktop shell now runs as a real
+         * user process linked from the same rust/suture-gui objects
+         * (user/guishell/shim.c + scripts/build_guishell.py).  The kernel only
+         * loads /mnt/fat/GUISHELL and gives the screen back on exit.  Only a
+         * system volume that predates the split (no GUISHELL file) falls back
+         * to the in-kernel runner. */
+        extern int user_run_disk_elf(const char *path);
+        vfs_stat_t gst;
+        if (vfs_stat("/mnt/fat/GUISHELL", &gst) == VFS_OK) {
+            r = user_run_disk_elf("/mnt/fat/GUISHELL");
+        } else {
+            shell_puts("startgui: no ring-3 shell image (/mnt/fat/GUISHELL), using the in-kernel runner\n");
+            r = slint_gui_run_shell();
+        }
+    }
     console_screen_enable(1);
     if (term_available()) term_clear();
     else fbcon_clear();
@@ -711,6 +729,38 @@ int shell_cmd_startgui(int argc, char **argv) {
 /* Explicit alias for the legacy C desktop (documented in the README). */
 int shell_cmd_startgui_classic(int argc, char **argv) {
     return startgui_classic(argc, argv);
+}
+
+/* v0.74 (M3): the desktop shell as a real ring-3 process.
+ *
+ * The ELF on the system volume is the same Rust shell source linked with the
+ * user libc instead of the kernel; it opens /dev/fb0 itself and drives the GUI
+ * bridge probes.  The kernel only loads it (user_run_disk_elf) and gives the
+ * screen back when it exits.  `startgui` runs this ELF when it is present;
+ * startgui-user always does (explicit ring-3 entry). */
+int shell_cmd_startgui_user(int argc, char **argv) {
+    extern int user_run_disk_elf(const char *path);
+    extern void console_screen_enable(int on);
+    extern int term_available(void);
+    extern void term_clear(void);
+    extern void fbcon_clear(void);
+    (void)argc; (void)argv;
+
+    shell_scroll_message("Starting SutureOS desktop (ring 3)...");
+    console_screen_enable(0);
+    const int r = user_run_disk_elf("/mnt/fat/GUISHELL");
+    console_screen_enable(1);
+    if (term_available()) term_clear();
+    else fbcon_clear();
+    if (r != 0) shell_printf("startgui-user: ring-3 shell failed (error %d)\n", r);
+    shell_puts("Desktop exited, returning to terminal\n");
+    {
+        extern int persist_present(void);
+        extern int persist_flush(void);
+        if (persist_present()) (void)persist_flush();
+    }
+    shell_puts(g_shell.prompt);
+    return r;
 }
 
 /* Slint GUI prototype (Stage 0): render ONE static frame with the Rust GUI stack
@@ -792,7 +842,20 @@ int shell_cmd_guishell(int argc, char **argv) {
     }
     shell_scroll_message("Starting desktop shell prototype...");
     console_screen_enable(0);
-    const int r = slint_gui_run_shell();
+    int r;
+    {
+        /* v0.74 (M3): guishell is the archive name of the same desktop shell
+         * runner; it now prefers the ring-3 ELF exactly like startgui so the
+         * swap/damage/logo gates exercise the user-space shell too. */
+        extern int user_run_disk_elf(const char *path);
+        vfs_stat_t gst;
+        if (vfs_stat("/mnt/fat/GUISHELL", &gst) == VFS_OK) {
+            r = user_run_disk_elf("/mnt/fat/GUISHELL");
+        } else {
+            shell_puts("guishell: no ring-3 shell image (/mnt/fat/GUISHELL), using the in-kernel runner\n");
+            r = slint_gui_run_shell();
+        }
+    }
     console_screen_enable(1);
     if (term_available()) term_clear();
     else fbcon_clear();

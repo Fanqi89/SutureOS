@@ -60,6 +60,8 @@ static void usb_input_idle(void)
     usb_hid_idle();
     usb_xhci_idle();
 }
+/* v0.74: the ring-3 shell's GUI bridge calls the same pump once per frame. */
+void slint_gui_usb_input_idle(void) { usb_input_idle(); }
 int suture_gui_vsync_hz100(void) { return vsync_hz100(); }
 
 extern uint32_t suture_gui_interactive_step(uint32_t *fb, int32_t w, int32_t h,
@@ -99,7 +101,21 @@ int slint_gui_linked(void) { return suture_gui_version() != 0; }
 /* v0.60.0: `guishell swapstat` - log the present/swap counters once. Returns the
  * present count (0 when the Rust object is not linked, so the caller can say so
  * honestly instead of printing zeros that look like a broken counter). */
-uint32_t slint_gui_swap_report(void) { return suture_gui_swap_report(); }
+/* v0.74: when the desktop shell runs in ring 3 its swap counters live in the
+ * user process, not in the kernel's copy of the Rust statics.  The user shim
+ * publishes the final count here before it exits.  A kernel-side run clears it
+ * on entry, so the two paths never mix. */
+static uint32_t g_user_swap_presents;
+/* Accumulate across ring-3 sessions: each shell process starts with fresh
+ * Rust statics, while `guishell swapstat` reports the running total since the
+ * last in-kernel run (which resets it on entry). */
+void slint_gui_publish_swap(uint32_t presents) { g_user_swap_presents += presents; }
+
+uint32_t slint_gui_swap_report(void)
+{
+    if (g_user_swap_presents != 0u) return g_user_swap_presents;
+    return suture_gui_swap_report();
+}
 
 /* ---- glyph access (v0.38.0) -------------------------------------------------
  * font8x16 lives in kernel/drivers/font.c, the CJK blob in kernel/term/cjk16.c.
@@ -333,6 +349,7 @@ int slint_gui_run_shell(void)
     extern volatile uint64_t g_tick_count;
 
     if (!slint_gui_linked()) return -1;
+    g_user_swap_presents = 0u;
     if (!limine_fb_addr || !limine_fb_width || !limine_fb_height) return -2;
     if (limine_fb_bpp != 32) return -3;
     uint32_t w = (uint32_t)limine_fb_width;

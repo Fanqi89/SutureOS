@@ -363,7 +363,13 @@ def main():
             wait_for(lambda t: '[gui-shell] swapstat' in t, 90)
             stats_after = [stats_tuple(m) for m in STAT_RE.findall(log_text())]
             p_after = stats_after[-1][0] if stats_after else 0
-            dp = p_after - p_before
+            # v0.74 (M3): `guishell` now runs the desktop shell as a fresh
+            # ring-3 process per session, so its Rust counters restart at 0.
+            # The pointer-motion session's own presents is p_after; only the
+            # legacy in-kernel runner carries counts across sessions (detected
+            # by the absence of the ring-3 launch marker).
+            ring3 = '[gui-shell] ring3:' in log_text()
+            dp = p_after if ring3 else p_after - p_before
             rate = dp / t_motion if t_motion > 0 else 0.0
             print('[swap] pointer-motion session: %d presents in %.2f s = %.1f '
                   'presents/s (fast-path frames are gated at 1 per 10 ms tick)'

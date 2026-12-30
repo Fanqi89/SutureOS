@@ -264,8 +264,8 @@ def main():
     check('munmap succeeded', '[memvma] munmap 64 MiB ok' in log)
     check('a second 64 MiB mapping succeeds (frames returned to the PMM)',
           '[memvma] remap 64 MiB ok (PMM pages reclaimed)' in log)
-    check('brk starts at USER_HEAP_START 0x42000000',
-          '[memvma] brk base=0x42000000' in log)
+    check('brk starts at USER_HEAP_START 0x44000000',
+          '[memvma] brk base=0x44000000' in log)
     check('brk grow / page write / shrink works',
           '[memvma] brk grow/touch/shrink ok' in log)
     check('mprotect RW->RO->RW works and W+X is refused',

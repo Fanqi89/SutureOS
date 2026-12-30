@@ -143,6 +143,23 @@ def load(path):
     from PIL import Image
     return Image.open(os.path.join(ROOT, path)).convert('RGB')
 
+def serial_text():
+    try:
+        return open(os.path.join(ROOT, SERIAL), 'rb').read().decode('utf-8', 'replace')
+    except OSError:
+        return ''
+
+
+def wait_serial(pred, timeout=90):
+    """Wait until the guest log satisfies pred (ring-3 startup is slower than
+    the old fixed sleeps; a missed click would fail every later check)."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if pred(serial_text()):
+            return True
+        time.sleep(0.5)
+    return False
+
 
 def boot():
     for p in (SERIAL, SHOT_BMP, SHOT_QOI, SHOT_BACK):
@@ -211,16 +228,21 @@ def main():
         print('waiting for the shell prompt ...', flush=True)
         time.sleep(75)
         press_keys(q, list('startgui') + ['ret'])
-        time.sleep(16)
+        wait_serial(lambda t: '[gui-shell] shell: loop (mouse=' in t and
+                    'taskbar: 4 pinned buttons' in t, timeout=120)
+        time.sleep(2.0)
         click(q, pos, *START_BTN)
         click(q, pos, MENU_X + 100, MENU_ITEMS_Y + IMG_ROW * MENU_ROW_H + 19)
-        time.sleep(2.5)
+        wait_serial(lambda t: 'image: loaded IMG.BMP 32x32' in t, timeout=30)
+        time.sleep(1.0)
         shot(q, SHOT_BMP)
         press_keys(q, ['right'])
-        time.sleep(2.5)
+        wait_serial(lambda t: 'image: loaded IMG.QOI 32x32' in t, timeout=30)
+        time.sleep(1.0)
         shot(q, SHOT_QOI)
         press_keys(q, ['left'])
-        time.sleep(2.5)
+        wait_serial(lambda t: t.count('image: loaded IMG.BMP') >= 2, timeout=30)
+        time.sleep(1.0)
         shot(q, SHOT_BACK)
         q.cmd('quit')
     finally:

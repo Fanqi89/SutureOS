@@ -118,7 +118,7 @@ int elf_segment_rights(const void *buf, size_t len, const elf_seg_t *seg,
     base = VMA_R;
     if ((seg->flags & ELF_PF_W) != 0 && (seg->flags & ELF_PF_X) == 0) base |= VMA_W;
     if ((seg->flags & ELF_PF_X) != 0) base |= VMA_X;
-    for (uint64_t p = 0; p < np; p++) out[p] = (uint8_t)base;
+    for (uint64_t p = 0; p < np; p++) out[p] = 0;
 
     /* Refine from the section table: exec sections are R-X, everything else that
      * is allocated is RW. A page touched by both keeps X (the stricter side). */
@@ -137,10 +137,21 @@ int elf_segment_rights(const void *buf, size_t len, const elf_seg_t *seg,
             last = (sh->sh_addr + sh->sh_size - 1 - start) / 4096u;
             if (last >= np) last = np - 1;
             for (p = first; p <= last; p++) {
-                if ((sh->sh_flags & SHF_EXECINSTR) != 0) out[p] = VMA_R | VMA_X;
-                else out[p] = VMA_R | VMA_W;
+                if ((sh->sh_flags & SHF_EXECINSTR) != 0) out[p] |= VMA_R | VMA_X;
+                else out[p] |= VMA_R | VMA_W;
             }
         }
+    }
+    /* v0.74: OR the section attributes instead of letting the last section
+     * overwrite a shared page.  In a single RWE PT_LOAD the page that holds the
+     * tail of .text and the head of .rodata must stay executable (RWE loses W),
+     * while pages that carry the tail of .rodata and the head of .data/.got
+     * must be writable.  Pages no section claims fall back to the program
+     * header defaults. */
+    for (uint64_t p = 0; p < np; p++) {
+        if (out[p] == 0) out[p] = (uint8_t)base;
+        if ((out[p] & VMA_W) != 0 && (out[p] & VMA_X) != 0)
+            out[p] &= (uint8_t)~VMA_W;
     }
     return (int)np;
 }

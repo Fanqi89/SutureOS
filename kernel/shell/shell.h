@@ -66,6 +66,7 @@ int shell_cmd_reboot(int argc, char **argv);
 int shell_cmd_shutdown(int argc, char **argv);
 int shell_cmd_startgui(int argc, char **argv);
 int shell_cmd_startgui_classic(int argc, char **argv);
+int shell_cmd_startgui_user(int argc, char **argv);
 int shell_cmd_ls(int argc, char **argv);
 int shell_cmd_cd(int argc, char **argv);
 int shell_cmd_pwd(int argc, char **argv);
@@ -173,5 +174,4 @@ void shell_set_colors(uint32_t fg, uint32_t bg);
 void shell_scroll_message(const char *msg);  /* For boot/shutdown messages */
 
 #endif /* STITCH_SHELL_H */
-
 

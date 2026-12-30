@@ -74,6 +74,59 @@
 #define V64_NR_LSEEK   20
 #define V64_NR_FSTAT   21
 
+/* ---- v0.74 (M3): GUI bridge probes for the ring-3 desktop shell ------------
+ * The Rust shell moved to user space, but input, the RTC, the Wayland server,
+ * the logo/font assets and the display present still live in the kernel.  This
+ * is one own-ABI number with subcommands (rdi=cmd, rsi=a1, rdx=a2) rather than
+ * a POSIX interface: it is the transitional bridge, and every call is cheap,
+ * non-blocking and copies only through validated user pointers. */
+#define V64_NR_GUI     22
+
+#define V64_GUI_TIME_NS        1u   /* -> u64 ns (best time source)           */
+#define V64_GUI_TICKS          2u   /* -> u64 g_tick_count (~100 Hz)          */
+#define V64_GUI_RTC_EPOCH      3u   /* -> u64 epoch seconds                   */
+#define V64_GUI_MOUSE_PRESENT  4u   /* -> int                                 */
+#define V64_GUI_MOUSE_POLL     5u   /* pump PS/2 mouse                        */
+#define V64_GUI_MOUSE_STATE    6u   /* a1=struct{int32 x,y,buttons}           */
+#define V64_GUI_MOUSE_CLICK    7u   /* -> packed click, bit63 = present       */
+#define V64_GUI_MOUSE_WHEEL    8u   /* -> wheel delta                         */
+#define V64_GUI_KBD_MODS       9u   /* -> modifier mask                       */
+#define V64_GUI_KBD_POLL       10u  /* -> scancode or negative                */
+#define V64_GUI_KBD_DECODE     11u  /* a1=scancode -> decoded char or 0       */
+#define V64_GUI_MOUSE_MOVE_TO  12u  /* a1=x a2=y                              */
+#define V64_GUI_USB_IDLE       13u  /* pump USB HID controllers               */
+#define V64_GUI_VSYNC_WAIT     14u  /* -> 1 edge / 0 timeout / -1 no source   */
+#define V64_GUI_VSYNC_HZ100    15u  /* -> vsync Hz * 100                      */
+#define V64_GUI_POWER_OFF      16u  /* ACPI S5 (does not return)              */
+#define V64_GUI_VGPU_PRESENT   17u  /* virtio-gpu present (no-op otherwise)   */
+#define V64_GUI_LOGIN_NAME     18u  /* a1=buf a2=cap -> len                   */
+#define V64_GUI_LOGIN_UID      19u  /* -> uid                                 */
+#define V64_GUI_WL_PUMP        20u  /* one wl_server desktop pump             */
+#define V64_GUI_WL_LATEST_INFO 21u  /* a1=struct v64_gui_wlinfo              */
+#define V64_GUI_WL_LATEST_COPY 22u  /* a1=user buffer -> bytes copied        */
+#define V64_GUI_WL_COUNT       23u  /* -> retained surface count              */
+#define V64_GUI_WL_AT_INFO     24u  /* a1=idx a2=info struct                  */
+#define V64_GUI_WL_AT_COPY     25u  /* a1=idx a2=user buffer -> bytes         */
+#define V64_GUI_WL_COMMIT_COUNT 26u /* -> commit counter                      */
+#define V64_GUI_PUBLISH_WINDOW 27u  /* a1=struct v64_gui_winpub               */
+#define V64_GUI_PUBLISH_SWAP   28u  /* a1=presents (guishell swapstat)        */
+
+struct v64_gui_wlinfo {
+    int32_t  w, h, stride, scale;
+    uint32_t serial;
+};
+
+struct v64_gui_winpub {
+    int32_t valid, x, y, w, h, focused;
+};
+
+struct v64_gui_mouse {
+    int32_t x, y, buttons;
+};
+
+/* Largest retained wl_surface the server can hand back (wl_server.h: 320x200). */
+#define V64_GUI_WL_MAX_BYTES (320u * 200u * 4u)
+
 #define V64_PROT_READ   0x1u
 #define V64_PROT_WRITE  0x2u
 #define V64_MAP_SHARED    0x01u
@@ -111,6 +164,213 @@ static int user_ptr_ok(const void *p, uint64_t len)
 {
     extern int el0_ptr_ok(uint64_t va, uint64_t len);
     return el0_ptr_ok((uint64_t)(uintptr_t)p, len);
+}
+
+static uint64_t gui_probe(uint64_t cmd, uint64_t a1, uint64_t a2)
+{
+    switch (cmd) {
+    case V64_GUI_TIME_NS: {
+        extern uint64_t time_source_now_ns(void);
+        return time_source_now_ns();
+    }
+    case V64_GUI_TICKS: {
+        extern volatile uint64_t g_tick_count;
+        return g_tick_count;
+    }
+    case V64_GUI_RTC_EPOCH: {
+        extern uint64_t rtc_now_epoch(void);
+        return rtc_now_epoch();
+    }
+    case V64_GUI_MOUSE_PRESENT: {
+        extern int mbos_mouse_present(void);
+        return (uint64_t)(int64_t)mbos_mouse_present();
+    }
+    case V64_GUI_MOUSE_POLL: {
+        extern void mbos_mouse_poll(void);
+        mbos_mouse_poll();
+        return 0;
+    }
+    case V64_GUI_MOUSE_STATE: {
+        extern int mbos_mouse_x(void), mbos_mouse_y(void), mbos_mouse_buttons(void);
+        struct v64_gui_mouse st;
+        if (a1 == 0 || !user_ptr_ok((const void *)(uintptr_t)a1, sizeof st))
+            return (uint64_t)-14;
+        st.x = mbos_mouse_x();
+        st.y = mbos_mouse_y();
+        st.buttons = mbos_mouse_buttons();
+        memcpy((void *)(uintptr_t)a1, &st, sizeof st);
+        return 0;
+    }
+    case V64_GUI_MOUSE_CLICK: {
+        extern int mbos_mouse_take_click(int *, int *, int *);
+        int cx = -1, cy = -1, cb = 0;
+        if (!mbos_mouse_take_click(&cx, &cy, &cb)) return 0;
+        return (1ull << 63) | ((uint64_t)(uint32_t)cx) |
+               ((uint64_t)(uint32_t)cy << 16) | ((uint64_t)(uint32_t)cb << 32);
+    }
+    case V64_GUI_MOUSE_WHEEL: {
+        extern int mbos_mouse_take_wheel(void);
+        return (uint64_t)(int64_t)mbos_mouse_take_wheel();
+    }
+    case V64_GUI_KBD_MODS: {
+        extern uint32_t mbos_kbd_mod_state(void);
+        return (uint64_t)mbos_kbd_mod_state();
+    }
+    case V64_GUI_KBD_POLL: {
+        extern int mbos_kbd_poll(void);
+        return (uint64_t)(int64_t)mbos_kbd_poll();
+    }
+    case V64_GUI_KBD_DECODE: {
+        extern int mbos_kbd_decode(unsigned char scancode);
+        return (uint64_t)(int64_t)mbos_kbd_decode((unsigned char)a1);
+    }
+    case V64_GUI_MOUSE_MOVE_TO: {
+        extern void mbos_mouse_move_to(int x, int y);
+        mbos_mouse_move_to((int)a1, (int)a2);
+        return 0;
+    }
+    case V64_GUI_USB_IDLE: {
+        extern void slint_gui_usb_input_idle(void);
+        slint_gui_usb_input_idle();
+        return 0;
+    }
+    case V64_GUI_VSYNC_WAIT: {
+        extern int vsync_present(void);
+        return (uint64_t)(int64_t)vsync_present();
+    }
+    case V64_GUI_VSYNC_HZ100: {
+        extern int vsync_hz100(void);
+        return (uint64_t)(int64_t)vsync_hz100();
+    }
+    case V64_GUI_POWER_OFF: {
+        extern void suture_power_off(void);
+        suture_power_off();
+        return 0;
+    }
+    case V64_GUI_VGPU_PRESENT: {
+        extern void virtio_gpu_fb_present(void);
+        virtio_gpu_fb_present();
+        return 0;
+    }
+    case V64_GUI_LOGIN_NAME: {
+        extern const char *login_current_user(void);
+        const char *u = login_current_user();
+        uint64_t n;
+        if (a1 == 0 || a2 == 0 || !user_ptr_ok((const void *)(uintptr_t)a1, a2))
+            return (uint64_t)-14;
+        if (u == NULL) u = "";
+        n = strlen(u);
+        if (n + 1 > a2) n = a2 - 1;
+        memcpy((void *)(uintptr_t)a1, u, (size_t)n);
+        ((char *)(uintptr_t)a1)[n] = '\0';
+        return n;
+    }
+    case V64_GUI_LOGIN_UID: {
+        extern uint32_t login_current_uid(void);
+        return (uint64_t)login_current_uid();
+    }
+    case V64_GUI_WL_PUMP: {
+        extern void wl_server_desktop_pump(void);
+        wl_server_desktop_pump();
+        return 0;
+    }
+    case V64_GUI_WL_LATEST_INFO: {
+        extern int wl_server_latest_surface(int *w, int *h, int *stride,
+                                            const uint8_t **px);
+        struct v64_gui_wlinfo inf;
+        int w = 0, h = 0, stride = 0;
+        const uint8_t *px = NULL;
+        if (a1 == 0 || !user_ptr_ok((const void *)(uintptr_t)a1, sizeof inf))
+            return (uint64_t)-14;
+        if (!wl_server_latest_surface(&w, &h, &stride, &px)) return 0;
+        inf.w = w;
+        inf.h = h;
+        inf.stride = stride;
+        inf.scale = 1;
+        inf.serial = 0;
+        memcpy((void *)(uintptr_t)a1, &inf, sizeof inf);
+        return 1;
+    }
+    case V64_GUI_WL_LATEST_COPY: {
+        extern int wl_server_latest_surface(int *w, int *h, int *stride,
+                                            const uint8_t **px);
+        int w = 0, h = 0, stride = 0;
+        const uint8_t *px = NULL;
+        uint32_t bytes;
+        if (!wl_server_latest_surface(&w, &h, &stride, &px) || px == NULL) return 0;
+        if (w <= 0 || h <= 0 || stride <= 0) return 0;
+        bytes = (uint32_t)stride * (uint32_t)h;
+        if (bytes == 0 || bytes > V64_GUI_WL_MAX_BYTES) return 0;
+        if (a1 == 0 || !user_ptr_ok((const void *)(uintptr_t)a1, bytes))
+            return (uint64_t)-14;
+        memcpy((void *)(uintptr_t)a1, px, bytes);
+        return bytes;
+    }
+    case V64_GUI_WL_COUNT: {
+        extern int wl_server_surface_count(void);
+        return (uint64_t)(int64_t)wl_server_surface_count();
+    }
+    case V64_GUI_WL_AT_INFO: {
+        extern int wl_server_surface_at(int idx, int *w, int *h, int *stride,
+                                        int *scale, uint32_t *serial,
+                                        const uint8_t **px);
+        struct v64_gui_wlinfo inf;
+        int w = 0, h = 0, stride = 0, scale = 1;
+        uint32_t serial = 0;
+        const uint8_t *px = NULL;
+        if (a2 == 0 || !user_ptr_ok((const void *)(uintptr_t)a2, sizeof inf))
+            return (uint64_t)-14;
+        if (!wl_server_surface_at((int)a1, &w, &h, &stride, &scale, &serial, &px))
+            return 0;
+        inf.w = w;
+        inf.h = h;
+        inf.stride = stride;
+        inf.scale = scale;
+        inf.serial = serial;
+        memcpy((void *)(uintptr_t)a2, &inf, sizeof inf);
+        return 1;
+    }
+    case V64_GUI_WL_AT_COPY: {
+        extern int wl_server_surface_at(int idx, int *w, int *h, int *stride,
+                                        int *scale, uint32_t *serial,
+                                        const uint8_t **px);
+        int w = 0, h = 0, stride = 0, scale = 1;
+        uint32_t serial = 0;
+        const uint8_t *px = NULL;
+        uint32_t bytes;
+        if (!wl_server_surface_at((int)a1, &w, &h, &stride, &scale, &serial, &px) ||
+            px == NULL)
+            return 0;
+        if (w <= 0 || h <= 0 || stride <= 0) return 0;
+        bytes = (uint32_t)stride * (uint32_t)h;
+        if (bytes == 0 || bytes > V64_GUI_WL_MAX_BYTES) return 0;
+        if (a2 == 0 || !user_ptr_ok((const void *)(uintptr_t)a2, bytes))
+            return (uint64_t)-14;
+        memcpy((void *)(uintptr_t)a2, px, bytes);
+        return bytes;
+    }
+    case V64_GUI_WL_COMMIT_COUNT: {
+        extern uint32_t wl_server_commit_count(void);
+        return (uint64_t)wl_server_commit_count();
+    }
+    case V64_GUI_PUBLISH_WINDOW: {
+        extern void wl_server_set_user_window(int valid, int x, int y, int w,
+                                              int h, int focused);
+        struct v64_gui_winpub wp;
+        if (a1 == 0 || !user_ptr_ok((const void *)(uintptr_t)a1, sizeof wp))
+            return (uint64_t)-14;
+        memcpy(&wp, (const void *)(uintptr_t)a1, sizeof wp);
+        wl_server_set_user_window(wp.valid, wp.x, wp.y, wp.w, wp.h, wp.focused);
+        return 0;
+    }
+    case V64_GUI_PUBLISH_SWAP: {
+        extern void slint_gui_publish_swap(uint32_t presents);
+        slint_gui_publish_swap((uint32_t)a1);
+        return 0;
+    }
+    default:
+        return (uint64_t)-22;
+    }
 }
 
 static void int80_handler(struct moos_regs *f)
@@ -248,6 +508,10 @@ static void int80_handler(struct moos_regs *f)
     case V64_NR_FSTAT:
         ret = syscall_invoke(SYS_FSTAT, frame_get(f, FRAME_RDI),
                              frame_get(f, FRAME_RSI), 0, 0, 0, 0);
+        break;
+    case V64_NR_GUI:
+        ret = gui_probe(frame_get(f, FRAME_RDI), frame_get(f, FRAME_RSI),
+                        frame_get(f, FRAME_RDX));
         break;
 
     case V64_NR_EXIT:

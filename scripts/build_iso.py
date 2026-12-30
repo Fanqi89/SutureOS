@@ -123,7 +123,16 @@ def main():
     # 2. Copy kernel to /boot/kernel.elf (for multiboot/Limine)
     boot_kernel = ISO_DIR / "boot" / "kernel.elf"
     shutil.copy2(kernel_src, boot_kernel)
-    
+
+    # 2b. v0.74 (M3): ring-3 desktop shell ELF (startgui runs it from the
+    # system volume; the installer copies /GUISHELL onto the installed disk).
+    guishell_src = BUILD / "system_bin" / "guishell"
+    if guishell_src.exists():
+        shutil.copy2(guishell_src, ISO_DIR / "GUISHELL")
+        print(f"Copied ring-3 desktop shell: GUISHELL ({guishell_src.stat().st_size} bytes)")
+    else:
+        print("WARNING: build/system_bin/guishell missing - run scripts/build.py first")
+
     # 3. Copy Limine files
     limine_files = [
         ("limine-bios.sys", "boot/limine/limine-bios.sys"),

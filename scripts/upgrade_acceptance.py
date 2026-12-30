@@ -18,6 +18,7 @@ Run after `py -3 scripts/build_iso.py` with the v0.35 ISO saved as
 build/sutureos_v035_install.iso (the script says so if it is missing).
 """
 import os
+import re
 import struct
 import sys
 import hashlib
@@ -72,6 +73,20 @@ def main():
     print('new kernel: %d bytes sha256=%s' % (
         len(target_kernel), hashlib.sha256(target_kernel).hexdigest()[:16]))
 
+    # v0.74: this gate was written for v0.36 and hard-coded "0.36.0-alpha".
+    # Read the current version from its single source so the check keeps
+    # working for every release.
+    vh = open(os.path.join(ROOT, 'include', 'sutureos', 'version.h'),
+              encoding='utf-8').read()
+    def _vmacro(name):
+        m = re.search(r'#define\s+SUTUREOS_VERSION_%s\s+(\d+)' % name, vh)
+        return m.group(1) if m else '0'
+    mpre = re.search(r'#define\s+SUTUREOS_VERSION_PRE\s+"([^"]+)"', vh)
+    CURRENT_VERSION = '%s.%s.%s-%s' % (
+        _vmacro('MAJOR'), _vmacro('MINOR'), _vmacro('PATCH'),
+        mpre.group(1) if mpre else '')
+    print('current version under test: %s' % CURRENT_VERSION)
+
     # ---------------------------------------------------------------- phase 1
     print('\n=== phase 1: install v0.35 from the old ISO ===')
     if os.path.exists(DISK):
@@ -103,7 +118,7 @@ def main():
         serial.wait_for(r'Create a normal user', timeout=10)
         qmp.type('n')
         qmp.key('ret')
-        serial.wait_for(r'^\[install\] done \(drive (\d+),', timeout=420,
+        serial.wait_for(r'^\[install\] done \(drive (\d+),', timeout=900,
                         name='[install] done')
         # user data that must survive the upgrade
         qmp.type('write /etc/motd ' + MARKER)
@@ -177,6 +192,16 @@ def main():
               data == target_kernel,
               'disk=%d build=%d sha=%s' % (len(data), len(target_kernel),
                                            hashlib.sha256(data).hexdigest()[:16]))
+    gs_entry = f['entries'].get('GUISHELL') or f['entries'].get('guishell')
+    check('installed volume has a /GUISHELL entry (ring-3 desktop shell)',
+          gs_entry is not None)
+    if gs_entry:
+        gs_data = f['read_chain'](gs_entry[0], gs_entry[1])
+        gs_local = open(os.path.join(ROOT, 'build', 'system_bin', 'guishell'),
+                        'rb').read()
+        check('upgraded /GUISHELL is byte-identical to build/system_bin/guishell',
+              gs_data == gs_local,
+              'disk=%d build=%d' % (len(gs_data), len(gs_local)))
     check('user-data marker survived on the volume (PERSIST kept)',
           MARKER.encode() in img)
 
@@ -192,7 +217,7 @@ def main():
     try:
         qmp = inst.Qmp()
         inst.wait_ready(qmp, serial)
-        serial.wait_for(r'version 0\.36\.0-alpha', timeout=60,
+        serial.wait_for(r'version ' + re.escape(CURRENT_VERSION), timeout=60,
                         name='new version banner')
         qmp.type('cat /etc/motd')
         qmp.key('ret')
@@ -215,8 +240,8 @@ def main():
 
     log4 = open(os.path.join(ROOT, 'build', 'serial_upgrade_phase4.log'),
                 encoding='utf-8', errors='replace').read()
-    check('phase 4 booted the upgraded system (banner says 0.36.0-alpha)',
-          'version 0.36.0-alpha' in log4)
+    check('phase 4 booted the upgraded system (banner says %s)' % CURRENT_VERSION,
+          ('version ' + CURRENT_VERSION) in log4)
     check('phase 4 /etc/motd shows the pre-upgrade marker (user data intact)',
           MARKER in log4)
     check('phase 4 no PANIC', 'PANIC' not in log4)

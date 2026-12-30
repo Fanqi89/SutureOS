@@ -91,10 +91,11 @@ def run_qemu():
                     '-BootWaitSeconds', '45', '-MonitorPort', '45901',
                     # The client's last step is writing the 250 KiB pixel copy to
                     # WL.BIN through the FAT32 write path, which is slow under TCG
-                    # (~20 KB/s). 8 s cut the file off at 151552/256000 bytes, so the
-                    # window is generous on purpose; the run still ends the moment
-                    # QEMU quits, it is not a sleep to pad the test.
-                    '-Keys', KEYS, '-AfterKeysSeconds', '35'],
+                    # (~20 KB/s, and slower on a loaded host).  8 s cut the file
+                    # off at 151552/256000 bytes and 35 s still cut it at
+                    # 172032/256000 in the v0.74 full sweep; 90 s is generous on
+                    # purpose, and the run still ends the moment QEMU quits.
+                    '-Keys', KEYS, '-AfterKeysSeconds', '90'],
                    cwd=ROOT, check=False)
     return open(LOG, encoding='utf-8', errors='replace').read()
 

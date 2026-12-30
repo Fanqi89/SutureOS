@@ -150,4 +150,11 @@ int wl_server_memfd_live(void);
 /* 1 once the server has started (a name is bound / a client connected). */
 int wl_server_active(void);
 
+/* v0.74: a desktop shell running in ring 3 cannot be reached through the
+ * kernel-side weak suture_gui_wayland_rect()/focused() hooks, so the shell
+ * publishes its Wayland window rectangle and keyboard-focus bit here once per
+ * frame (the GUI bridge probe forwards them). valid=0 returns to the existing
+ * kernel-side hooks / terminal fallbacks. */
+void wl_server_set_user_window(int valid, int x, int y, int w, int h, int focused);
+
 #endif /* SUTUREOS_WL_SERVER_H */

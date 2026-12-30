@@ -285,6 +285,21 @@ static int      g_win_ok;              /* a window rectangle is currently known 
 static int      g_win_x, g_win_y, g_win_w, g_win_h;
 static int      g_kb_focused = 1;      /* last focus state acted on             */
 static uint32_t g_kb_gated;            /* key events dropped by the focus gate   */
+
+/* v0.74: ring-3 shell publication (see wl_server_set_user_window). */
+static int g_user_win_valid;
+static int g_user_win_x, g_user_win_y, g_user_win_w, g_user_win_h;
+static int g_user_win_focused = 1;
+
+void wl_server_set_user_window(int valid, int x, int y, int w, int h, int focused)
+{
+    g_user_win_valid = valid ? 1 : 0;
+    g_user_win_x = x;
+    g_user_win_y = y;
+    g_user_win_w = w;
+    g_user_win_h = h;
+    g_user_win_focused = focused ? 1 : 0;
+}
 static uint32_t g_ptr_leaves;          /* leaves because the pointer left        */
 static uint32_t g_win_changes;         /* window rectangle changes seen         */
 static int      g_win_from_shell;      /* 1 = the rectangle came from the shell  */
@@ -1902,7 +1917,13 @@ static int wayland_window(int allow_default, int *x, int *y, int *w, int *h)
     int nx = 0, ny = 0, nw = 0, nh = 0;
     int from_shell = 0;
 
-    if (suture_gui_wayland_rect != NULL &&
+    if (g_user_win_valid && g_user_win_w > 0 && g_user_win_h > 0) {
+        nx = g_user_win_x;
+        ny = g_user_win_y;
+        nw = g_user_win_w;
+        nh = g_user_win_h;
+        from_shell = 1;
+    } else if (suture_gui_wayland_rect != NULL &&
         suture_gui_wayland_rect(&nx, &ny, &nw, &nh) == 1 && nw > 0 && nh > 0) {
         from_shell = 1;
     } else if (allow_default) {
@@ -1947,6 +1968,7 @@ static int wayland_window(int allow_default, int *x, int *y, int *w, int *h)
  * behaviour). */
 static int window_focused(void)
 {
+    if (g_user_win_valid) return g_user_win_focused != 0;
     if (!g_win_from_shell) return 1;
     return suture_gui_wayland_focused() != 0;
 }

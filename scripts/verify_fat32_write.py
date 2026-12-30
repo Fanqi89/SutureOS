@@ -54,7 +54,7 @@ def parse(img: bytes):
         out = b""
         cl = first
         guard = 0
-        while 2 <= cl < 0x0FFFFFF8 and guard < 4096:
+        while 2 <= cl < 0x0FFFFFF8 and guard < 65536:
             sec = data_start + (cl - 2) * spc
             out += img[sec * S:(sec + spc) * S]
             cl = fget(cl)
@@ -241,12 +241,12 @@ def main():
     live = set()
     for nm, (first, _sz) in v["entries"].items():
         cl, guard = first, 0
-        while 2 <= cl < 0x0FFFFFF8 and guard < 4096:
+        while 2 <= cl < 0x0FFFFFF8 and guard < 65536:
             live.add(cl)
             cl = v["fget"](cl)
             guard += 1
     _cl, _guard = v["rootclus"], 0
-    while 2 <= _cl < 0x0FFFFFF8 and _guard < 4096:
+    while 2 <= _cl < 0x0FFFFFF8 and _guard < 65536:
         live.add(_cl)
         _cl = v["fget"](_cl)
         _guard += 1

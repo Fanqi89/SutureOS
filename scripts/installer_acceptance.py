@@ -217,7 +217,12 @@ def phase1_install(disk, serial_log, checker):
         qmp.key("ret")
         m = serial.wait_for(r"^\[install\] done \(drive (\d+), partition LBA (\d+), "
                             r"root_password=(\w+), user=(\w+)\)",
-                            timeout=420, name="[install] done")
+                            # v0.74 (M3): the installed system now also carries the
+                            # 3.5 MB ring-3 desktop ELF.  FAT32 writes in QEMU TCG
+                            # run at ~25 KB/s, so the ~10.5 MB system copy needs
+                            # more than the old 420 s budget (measured: still
+                            # copying GUISHELL at 420 s, finished well within 900).
+                            timeout=900, name="[install] done")
         print(f"  guest: {m.group(0)}")
         checker.check(m.group(2) == str(PART_LBA), "guest used partition LBA 2048", m.group(2))
         checker.check(m.group(3) == "set", "guest reports root_password=set")
@@ -426,6 +431,13 @@ def phase2_verify_image(image, checker):
     checker.check(limine is not None, "/limine-bios.sys exists")
     if limine is not None:
         checker.check(limine == LIMINE_SYS.read_bytes(), "/limine-bios.sys byte-identical")
+    # v0.74 (M3): the installed system must carry the ring-3 desktop shell ELF.
+    guishell = file_bytes("/GUISHELL")
+    checker.check(guishell is not None, "/GUISHELL (ring-3 desktop shell) exists")
+    gs_local = ROOT / "build" / "system_bin" / "guishell"
+    if guishell is not None and gs_local.exists():
+        checker.check(guishell == gs_local.read_bytes(),
+                      "/GUISHELL byte-identical to build/system_bin/guishell")
     conf = file_bytes("/limine.conf")
     checker.check(conf is not None, "/limine.conf exists")
     if conf:

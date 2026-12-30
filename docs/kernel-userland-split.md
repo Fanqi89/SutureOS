@@ -24,8 +24,8 @@
 | 里程碑 | 内容 | 判据 |
 |---|---|---|
 | **M1 / v0.73** | 内核让出资源：现代用户地址空间、真阻塞+抢占、`/dev/fb0`、`/dev/input/event0`、盘上 ELF、任务/fd 扩容 | 6 个新门禁 + 原 36 门全绿；**GUI 外观零变化**（`startgui` 仍是 Rust 外壳） |
-| **M2 / v0.74** | 用户态合成器第一帧：ring 3 进程独占 `/dev/fb0`，读输入事件，画桌面场景（模糊/圆角/窗口） | `startgui-user` 可进入、宿主逐像素验收、`startgui` 原路径不受影响 |
-| **M3 / v0.75** | 用户态桌面接管 `startgui`：窗口管理/任务栏/菜单搬到用户态，应用作为 shm 客户端（复用现有 `wl_server` 协议层） | 外观基线重建 + 全套 GUI 门禁迁到新桌面 |
+| **M2 / v0.73** | 用户态桌面第一帧：ring 3 进程独占 `/dev/fb0`，读输入事件，画桌面场景（`run desktop` 原型） | `run desktop` 串口与光标位移验收（已完成） |
+| **M3 / v0.74** | 用户态桌面接管 `startgui`：同一份 rust/suture-gui 外壳链接为 ring-3 ELF `/GUISHELL`，由 GUI 桥接探针取输入/时间/Wayland/电源（详见 `docs/ring3-desktop.md`）；窗口管理/任务栏/菜单全部在用户态，Wayland 客户端仍经内核 `wl_server` 服务 | `startgui` / `guishell` 默认走 ring-3；全套 GUI 门禁 + 安装/升级门禁通过（已完成） |
 | **M4** | SDK/ABI 冻结 + 第三方桌面 | 第三方程序按文档即可编译运行 |
 
 本文件的**本轮范围只有 M1**。
@@ -39,8 +39,8 @@
 
 ```
 0x40000000  USER_CODE_BASE      ELF 镜像（.text R-X / .rodata R）
-0x41000000  USER_DATA_MAX       代码+数据区上限 16 MiB
-0x42000000  USER_HEAP_START     brk 堆基址（RW, NX, 懒分配）
+0x44000000  USER_DATA_MAX       代码+数据区上限 64 MiB
+0x44000000  USER_HEAP_START     brk 堆基址（RW, NX, 懒分配）
 0x50000000  USER_HEAP_MAX       = mmap 区起点
 0x50000000  USER_MMAP_START     匿名/共享映射（向上增长，懒分配）
 0x70000000  USER_MMAP_MAX       mmap 区上限（到顶返回 -ENOMEM，不留空隙）
@@ -171,4 +171,3 @@ SutureOS 本体是 **GPL-3.0**。因此 `C:\Users\fanqi\Desktop\自研操作系�
 | musl 实测树 | `VimtuOS/third_party/musl`（2699 文件 + `config.mak` + `musl_archive_win.py` + 4 GiB 重定位踩坑记录） | musl MIT | **Windows+clang 下唯一有实证的路线**；musl 侧只给 `libc.a`，`_start` 用我们自己的 `crt0.S` |
 
 **不可移植**（许可不兼容，已实读）：DragonOS / Utopia / Utopia-2024 / Reedx-Kernel / HunDunOS = GPL-2.0-only；hudos 无 LICENSE 文件（README 写 GPLv2，授权链不完整）；UniOS / Nilix = AGPL-3.0；KunOS/QNOS/C-UnknownOS/SaylterOS/aether-naos/GrapeOS-Course/FunsOS 无 LICENSE 文件。
-

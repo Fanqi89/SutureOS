@@ -450,11 +450,22 @@ int user_run_disk_elf(const char *path)
         const uint32_t rwx = VMA_R |
                              (((segs[i].flags & ELF_PF_W) != 0) ? VMA_W : 0) |
                              (((segs[i].flags & ELF_PF_X) != 0) ? VMA_X : 0);
-        const uint64_t np = (((segs[i].vaddr & ~0xFFFULL) + segs[i].memsz +
-                              0xFFFULL) & ~0xFFFULL) / USER_PAGE;
+        /* v0.74: np is a PAGE COUNT, not the end page number.  The old
+         * expression divided the aligned end VA by the page size, so for the
+         * ring-3 shell it produced 0x41ee2 (4.3 million), always exceeded the
+         * cap and left the whole segment RX. */
+        const uint64_t seg_lo = segs[i].vaddr & ~0xFFFULL;
+        const uint64_t seg_hi = (segs[i].vaddr + segs[i].memsz + 0xFFFULL) &
+                                ~0xFFFULL;
+        const uint64_t np = (seg_hi - seg_lo) / USER_PAGE;
         uint8_t *rights = NULL;
         int rc;
-        if (np <= 4096u) rights = (uint8_t *)lemis_heap_alloc((size_t)np);
+        /* v0.74: the ring-3 Rust shell has one ~7900-page LOAD segment (most
+         * of it .bss), so the former 4096-page cap dropped the per-page rights
+         * table and the whole segment became RX - the first data write then
+         * died with a #PF ("kind=code-write").  The 64 MiB image window needs
+         * at most 16384 pages; allow 65536. */
+        if (np <= 65536u) rights = (uint8_t *)lemis_heap_alloc((size_t)np);
         if (rights != NULL &&
             elf_segment_rights(file, len, &segs[i], rights, np) < 0) rights = NULL;
         rc = userspace_elf_map(us, segs[i].vaddr, segs[i].filesz, segs[i].memsz,

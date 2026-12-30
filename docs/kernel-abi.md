@@ -67,8 +67,8 @@
 ```
 0x40000000  USER_CODE_BASE     ELF / blob 代码（R-X）
 0x40100000  USER_DATA         .data/.bss（RW, NX）
-0x41000000  USER_DATA_MAX     代码+数据区上限 16 MiB
-0x42000000  USER_HEAP_START   brk 堆（RW, NX, 懒分配）
+0x44000000  USER_DATA_MAX     代码+数据区上限 64 MiB
+0x44000000  USER_HEAP_START   brk 堆（RW, NX, 懒分配）
 0x50000000  USER_HEAP_MAX     = mmap 区起点
 0x50000000  USER_MMAP_START   匿名/共享映射（懒分配）
 0x70000000  USER_MMAP_MAX     mmap 区上限
@@ -118,6 +118,14 @@ struct input_event { uint64_t sec, usec; uint16_t type, code; uint32_t value; };
 - `memfd_create(name, 0)` → 匿名共享内存 fd；`mmap(..., MAP_SHARED, fd, 0)` 同一对象映射多次共享物理页。
 - `sendmsg`/`recvmsg` 支持 `SCM_RIGHTS`（最多 8 个描述符/次）：客户端把 memfd 交给合成器。
 - **限制**：只支持已经在上面的四件套；`bind/listen/accept`、`AF_INET` 之外的地址族不在 ABI 承诺内。
+
+### 6.1 M3 GUI 桥接（过渡 ABI）
+
+`int 0x80` 号 **22**（`rdi=cmd, rsi=a1, rdx=a2`）是 ring-3 桌面外壳
+（`/GUISHELL`，见 `docs/ring3-desktop.md`）向内核请求输入、时间/RTC、vsync/present、
+登录用户、Wayland pump/surface 读取、发布 Wayland 窗口矩形/焦点与 swap 计数的探针面。
+共 28 个子命令（1..28），全部非阻塞、轻量，用户指针经 `el0` 页表校验；它不是 POSIX
+接口，也不在 M1 的 syscall 承诺之内，后续随合成器迁入用户态而收敛。
 
 ## 7. 错误码
 

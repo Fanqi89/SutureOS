@@ -8,6 +8,10 @@ in the repository.
 
 ## [Unreleased]
 
+## [v0.74.0-alpha] — 2026-12-30
+
+发布正文见 `docs/release-notes-v0.74.0-alpha.md`。**M3 完成：ring-3 Rust 桌面外壳接管 `startgui`/`guishell`**：同一份 `rust/suture-gui` 链接为系统卷上的 `/GUISHELL`（3.5 MB ELF，30.4 MB `.bss`），经 int 0x80 号 22 的 GUI 桥接探针取输入/时间/Wayland/电源，内核终端与外观不变；用户映像窗口扩大到 64 MiB（`USER_DATA_MAX=USER_HEAP_START=0x44000000`），修复盘上 ELF 页数计算（结束 VA 当页数）、单 RWE 段共享页权限合并、`el0_str_ok` 页表兜底；ISO/测试盘/install/upgrade 携带 `/GUISHELL`，缺 ELF 时回退内核 runner。详见 `docs/ring3-desktop.md`。
+
 ## [v0.72.0-alpha] — 2026-12-10
 
 发布正文见 `docs/release-notes-v0.72.0-alpha.md`。**设置变真应用 + 第三种风格 + 切换只改 GUI（壁纸不动、不再卡 2–4 秒）+ 任务栏点击=最小化/弹回 + 亚克力透视下层窗口 + 实机 USB 键盘（新增 xHCI）**。

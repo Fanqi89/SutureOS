@@ -5,8 +5,8 @@
  * already used:
  *
  *   0x40000000 USER_CODE_BASE   image / ELF segments (ELF: R-X, blob: RWX)
- *   0x41000000 USER_DATA_MAX    image capacity ceiling (16 MiB)
- *   0x42000000 USER_HEAP_START  brk heap (RW, NX, lazy)
+ *   0x44000000 USER_DATA_MAX    image capacity ceiling (64 MiB)
+ *   0x44000000 USER_HEAP_START  brk heap (RW, NX, lazy)
  *   0x50000000 USER_HEAP_MAX  = USER_MMAP_START
  *   0x70000000 USER_MMAP_MAX  = end of mmap region (top guard page above)
  *   0x7FF00000 USER_STACK_TOP   stack, grows down (RW, NX, lazy, max 8 MiB)
@@ -36,8 +36,14 @@
 
 /* ---------------- layout (contract §3) ---------------- */
 #define USER_CODE_BASE       0x40000000ull
-#define USER_DATA_MAX        0x41000000ull
-#define USER_HEAP_START      0x42000000ull
+/* v0.74 (M3): the ring-3 Rust desktop shell needs ~40 MiB of image (.bss for
+ * the three frame buffers, window layers, wallpaper and acrylic scratch) and
+ * the old 16 MiB ceiling could not hold it.  The image window was widened to
+ * 64 MiB and the brk heap moved up with it; the heap still ends at the same
+ * 0x50000000 where the mmap window starts.  Only addresses change: every
+ * allocation remains lazy, so an idle system costs no extra frames. */
+#define USER_DATA_MAX        0x44000000ull
+#define USER_HEAP_START      0x44000000ull
 #define USER_HEAP_MAX        0x50000000ull
 #define USER_MMAP_START      0x50000000ull
 #define USER_MMAP_MAX        0x70000000ull
