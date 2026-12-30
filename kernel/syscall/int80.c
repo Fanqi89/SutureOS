@@ -166,6 +166,18 @@ static int user_ptr_ok(const void *p, uint64_t len)
     return el0_ptr_ok((uint64_t)(uintptr_t)p, len);
 }
 
+#ifdef SUTUREOS_CORE_PROFILE
+/* The standalone SutureKernel profile links no GUI bridge, Wayland server,
+ * Rust GUI or vsync module.  Keep the ABI number reserved (returns -ENOSYS)
+ * so a later distribution can add the probe module without renumbering. */
+static uint64_t gui_probe(uint64_t cmd, uint64_t a1, uint64_t a2)
+{
+    (void)cmd;
+    (void)a1;
+    (void)a2;
+    return (uint64_t)(int64_t)-38;  /* -ENOSYS */
+}
+#else
 static uint64_t gui_probe(uint64_t cmd, uint64_t a1, uint64_t a2)
 {
     switch (cmd) {
@@ -372,6 +384,7 @@ static uint64_t gui_probe(uint64_t cmd, uint64_t a1, uint64_t a2)
         return (uint64_t)-22;
     }
 }
+#endif
 
 static void int80_handler(struct moos_regs *f)
 {

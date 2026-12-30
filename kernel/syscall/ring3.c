@@ -497,6 +497,7 @@ int user_run_disk_elf(const char *path)
 
 /* ---------------- built-in program registry ---------------- */
 
+#ifndef SUTUREOS_CORE_PROFILE
 extern const uint8_t _binary_hello_bin_start[];
 extern const uint8_t _binary_hello_bin_end[];
 extern const uint8_t _binary_hello_bin_size[];
@@ -592,6 +593,7 @@ extern const uint8_t _binary_preempt_bin_size[];
 extern const uint8_t _binary_blk_bin_start[];
 extern const uint8_t _binary_blk_bin_end[];
 extern const uint8_t _binary_blk_bin_size[];
+#endif /* !SUTUREOS_CORE_PROFILE */
 
 typedef struct {
     const char *name;
@@ -599,6 +601,7 @@ typedef struct {
     const uint8_t *size_ptr;
 } user_program_t;
 
+#ifndef SUTUREOS_CORE_PROFILE
 static const user_program_t g_programs[] = {
     { "hello", _binary_hello_bin_start, _binary_hello_bin_size },
     { "probe", _binary_probe_bin_start, _binary_probe_bin_size },
@@ -639,6 +642,13 @@ static const user_program_t g_programs[] = {
     { "preempt", _binary_preempt_bin_start, _binary_preempt_bin_size },
     { "blk", _binary_blk_bin_start, _binary_blk_bin_size },
 };
+#else
+/* Core profile: the only embedded ring-3 blob is user/init.S (selftest).
+ * Distributions ship their own ELF programs on disk, not in this table. */
+static const user_program_t g_programs[] = {
+    { "", 0, 0 },
+};
+#endif
 
 /* Argument line for the variant entries (NULL = no argv frame). */
 static const char *program_argline(const char *name)

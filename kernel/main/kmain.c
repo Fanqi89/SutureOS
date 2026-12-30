@@ -18,6 +18,7 @@
 #include "sutureos/version.h"   /* SUTUREOS_VERSION */
 #include "userdb.h"             /* accounts for the /home skeleton */
 #include "nvme.h"    /* blk_nvme_present()/mmio_base()/version() diagnostics */
+#include "sutureos/kernel_name.h"   /* SUTUREKERNEL_NAME / version (core profile) */
 
 /* Module self-test declarations */
 void st_vim_gdt_idt_test(void);
@@ -240,7 +241,15 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
         }
     }
 
-    /* Banner */
+    /* Banner.  The full SutureOS distribution keeps its frozen boot
+     * presentation byte-for-byte; the standalone core profile identifies the
+     * reusable kernel itself as SutureKernel. */
+#ifdef SUTUREOS_CORE_PROFILE
+    console_puts("\n");
+    console_printf("%s %s - standalone kernel core\n",
+                   SUTUREKERNEL_NAME, SUTUREOS_VERSION);
+    console_puts("SutureOS is the reference distribution built on this kernel\n");
+#else
     console_puts("\n");
     console_puts("  ____  _   _ _                 ____  ____\n");
     console_puts(" / ___|| | | | |_ _   _ _ __ __ / ___|/ ___|\n");
@@ -250,6 +259,7 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
     console_puts("\n");
     console_puts("SutureOS - a stitched-together hobby OS kernel\n");
     console_puts("Built from 15 open-source hobby OS kernels\n");
+#endif
     console_puts("\n");
     /* Linux-style boot log. Everything below (and above) also goes to COM1, so
      * an automated boot can diff the whole sequence. */
@@ -324,6 +334,7 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
      * From here on every console_putc()/console_printf() is rendered as ANSI
      * text on a black-background, white-text terminal: the Linux-like console
      * that comes up before (and instead of) the GUI. */
+#ifndef SUTUREOS_CORE_PROFILE
     {
         extern void term_init_from_limine(void);
         extern int term_available(void);
@@ -345,6 +356,9 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
             console_puts("[init] terminal unavailable - continuing on fbcon/serial\n");
         }
     }
+#else
+    console_puts("[init] core profile: fbcon/serial console only (no GUI, no shell)\n");
+#endif
 
     /* ==================== Block devices + VFS bring-up ==================== */
     console_puts("\n[init] Initializing block layer + VFS...\n");
@@ -1108,7 +1122,11 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
     struct sched_task *idle_task = &sched_cpu.tasks[idle_tid];
     eevdf_init_cpu_idle(idle_task);
 
+#ifdef SUTUREOS_CORE_PROFILE
+    console_puts("\n[suturekernel] Phase-1 self-tests complete. Starting kernel init task...\n");
+#else
     console_puts("\n[stitch] Phase-1 self-tests complete. Starting shell...\n");
+#endif
 
     /* Create init task that runs the shell */
     /* Completed syscalls: mmap -> mprotect -> munmap round trip, plus the user-ABI
@@ -1148,6 +1166,18 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
         (void)syscalls2_boot_selftest();
     }
 
+#ifdef SUTUREOS_CORE_PROFILE
+    /* The core image owns no shell or GUI.  Its one init task is supplied by
+     * the image builder (examples/suturekernel-hello), which is exactly the
+     * hook an OS distribution built on libsuturekernel.a replaces. */
+    extern int suturekernel_main(void);
+    int shell_tid = sched_eevdf_create((void (*)(void *))(uintptr_t)suturekernel_main, NULL, 0);
+    if (shell_tid < 0) {
+        console_puts("[suturekernel] ERROR: failed to create init task\n");
+    } else {
+        console_printf("[suturekernel] init task created (tid=%d)\n", shell_tid);
+    }
+#else
     extern int shell_run(void);
     int shell_tid = sched_eevdf_create((void (*)(void *))(uintptr_t)shell_run, NULL, 0);
     if (shell_tid < 0) {
@@ -1155,6 +1185,7 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
     } else {
         console_printf("[init] Shell task created (tid=%d)\n", shell_tid);
     }
+#endif
 
     console_puts("\n[stitch] Starting EEVDF scheduler...\n");
 

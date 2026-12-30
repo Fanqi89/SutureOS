@@ -162,6 +162,14 @@ composition.
 +-------------------------------------------------------------+
 ```
 
+The reusable kernel core has its own name, **SutureKernel**, and a standalone
+headless build profile (no GUI, no in-kernel shell, no Wayland server, no Rust
+GUI): `python3 scripts/build_suturekernel.py` produces `build/suturekernel.elf`,
+`build/kcore/libsuturekernel.a` and a bootable `build/suturekernel.iso`, while
+SutureOS remains the full reference distribution built on that kernel. See
+[docs/suturekernel.md](docs/suturekernel.md) for the boundary, the adopter init
+hook (`int suturekernel_main(void)`) and the QEMU acceptance.
+
 Repository layout (abridged):
 
 ```
@@ -204,6 +212,7 @@ tests/         symbol scan, SquashFS host harness
 python3 scripts/build.py           # kernel    -> build/kernel.elf
 python3 scripts/build_iso.py       # bootable  -> build/sutureos.iso
 python3 scripts/build_boot_disk.py # optional original BIOS chain image
+python3 scripts/build_suturekernel.py # headless SutureKernel core + static archive + core ISO
 ```
 
 The version string has a single source of truth: `include/sutureos/version.h`.

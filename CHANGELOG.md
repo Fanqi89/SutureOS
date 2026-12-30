@@ -8,6 +8,10 @@ in the repository.
 
 ## [Unreleased]
 
+## [v0.75.0-alpha] — 2026-12-30
+
+发布正文见 `docs/release-notes-v0.75.0-alpha.md`。**内核核心独立出来：SutureKernel（可抛离 GUI、终端 shell、内核内应用、Wayland 服务与 Rust GUI 单独构建）**：`scripts/build_suturekernel.py` 产出 2.27 MB 的 `build/suturekernel.elf`、`build/kcore/libsuturekernel.a`（119 个对象）与可启动的 `build/suturekernel.iso`；独立 init 任务 `examples/suturekernel-hello/main.c`（`suturekernel_main`）从静态库外链接，真 QEMU 启动到 `SutureKernel` banner、16/16 自检与 `RESULT: PASS`，无 GUI/shell/Wayland 行。完整 SutureOS 仍是参考发行版，源码路径不变（仅在 `SUTUREOS_CORE_PROFILE` 下走核心分支）。
+
 ## [v0.74.0-alpha] — 2026-12-30
 
 发布正文见 `docs/release-notes-v0.74.0-alpha.md`。**M3 完成：ring-3 Rust 桌面外壳接管 `startgui`/`guishell`**：同一份 `rust/suture-gui` 链接为系统卷上的 `/GUISHELL`（3.5 MB ELF，30.4 MB `.bss`），经 int 0x80 号 22 的 GUI 桥接探针取输入/时间/Wayland/电源，内核终端与外观不变；用户映像窗口扩大到 64 MiB（`USER_DATA_MAX=USER_HEAP_START=0x44000000`），修复盘上 ELF 页数计算（结束 VA 当页数）、单 RWE 段共享页权限合并、`el0_str_ok` 页表兜底；ISO/测试盘/install/upgrade 携带 `/GUISHELL`，缺 ELF 时回退内核 runner。详见 `docs/ring3-desktop.md`。

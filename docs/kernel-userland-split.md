@@ -26,7 +26,7 @@
 | **M1 / v0.73** | 内核让出资源：现代用户地址空间、真阻塞+抢占、`/dev/fb0`、`/dev/input/event0`、盘上 ELF、任务/fd 扩容 | 6 个新门禁 + 原 36 门全绿；**GUI 外观零变化**（`startgui` 仍是 Rust 外壳） |
 | **M2 / v0.73** | 用户态桌面第一帧：ring 3 进程独占 `/dev/fb0`，读输入事件，画桌面场景（`run desktop` 原型） | `run desktop` 串口与光标位移验收（已完成） |
 | **M3 / v0.74** | 用户态桌面接管 `startgui`：同一份 rust/suture-gui 外壳链接为 ring-3 ELF `/GUISHELL`，由 GUI 桥接探针取输入/时间/Wayland/电源（详见 `docs/ring3-desktop.md`）；窗口管理/任务栏/菜单全部在用户态，Wayland 客户端仍经内核 `wl_server` 服务 | `startgui` / `guishell` 默认走 ring-3；全套 GUI 门禁 + 安装/升级门禁通过（已完成） |
-| **M4** | SDK/ABI 冻结 + 第三方桌面 | 第三方程序按文档即可编译运行 |
+| **M4** | SDK/ABI 冻结 + 第三方桌面（v0.75 已落 **SutureKernel** 可剥离内核核心画像，见 `docs/suturekernel.md`；稳定 ABI 与第三方桌面仍待做） | 第三方程序按文档即可编译运行 |
 
 本文件的**本轮范围只有 M1**。
 

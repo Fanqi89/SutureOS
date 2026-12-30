@@ -422,7 +422,9 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t len,
         if (pfd >= 0) {
             EL0_CHECK(buf, len);
             if (unix_is_fd(pfd)) {
+#ifndef SUTUREOS_CORE_PROFILE
                 extern void wl_sock_pump_fd(int fd);
+#endif
                 /* W2: a blocking read. Without data the caller used to get
                  * -EAGAIN immediately; now it sleeps on the IPC wait queue (the
                  * peer's write/close wakes it) for at most READ_BLOCK_MS. The
@@ -432,13 +434,17 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t len,
                 for (;;) {
                     if (sys_in_int80()) {
                         /* shared IRQ stack: never sleep here (see above) */
+#ifndef SUTUREOS_CORE_PROFILE
                         wl_sock_pump_fd(pfd);
+#endif
                         return (uint64_t)(int64_t)unix_read_fd(
                             pfd, (void *)(uintptr_t)buf, (uint32_t)len);
                     }
                     const int r = unix_read_fd(pfd, (void *)(uintptr_t)buf,
                                                (uint32_t)len);
+#ifndef SUTUREOS_CORE_PROFILE
                     wl_sock_pump_fd(pfd);   /* dispatch pending Wayland requests */
+#endif
                     if (r != -11) return (uint64_t)(int64_t)r;   /* not -EAGAIN */
                     if (waitq_wait(ipc_waitq(), "read", READ_BLOCK_MS) != 0)
                         return (uint64_t)(int64_t)r;             /* timed out */
@@ -480,10 +486,14 @@ uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t len,
         if (pfd >= 0) {
             EL0_CHECK(buf, len);
             if (unix_is_fd(pfd)) {
+#ifndef SUTUREOS_CORE_PROFILE
                 extern void wl_sock_pump_fd(int fd);
+#endif
                 const int64_t w = unix_write_fd(pfd, (const void *)(uintptr_t)buf,
                                                 (uint32_t)len);
+#ifndef SUTUREOS_CORE_PROFILE
                 wl_sock_pump_fd(pfd);       /* dispatch pending Wayland requests */
+#endif
                 return (uint64_t)w;
             }
             return (uint64_t)(int64_t)pipe_write_fd(pfd, (const void *)(uintptr_t)buf,
