@@ -253,6 +253,10 @@ static void int80_handler(struct moos_regs *f)
     case V64_NR_EXIT:
         /* Leave the iretq frame behind and resume the kernel launcher. */
         if (ring3_active()) {
+            /* v0.73: this path never reaches the epilogue below, so clear the
+             * int80-depth marker here - otherwise it stays 1 forever and every
+             * later blocking read degrades to -EAGAIN (run blk never slept). */
+            sys_set_int80_depth(0);
             ring3_exit_user(frame_get(f, FRAME_RDI));   /* does not return */
         }
         ret = 0;

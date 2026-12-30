@@ -363,6 +363,11 @@ def main():
                 # window), then type
                 move_to(200, 200)                  # settings window body
                 click()
+                # v0.73: (200,200) lands on the settings style row just like
+                # in the terminal phase; the frame after a style switch takes
+                # several seconds (tracked perf issue), so wait for it to
+                # finish before typing or the keys are still in the 8042.
+                time.sleep(12.0)
                 for ch in ('j', 'k', 'l'):
                     q.hmp('sendkey ' + ch)
                     time.sleep(0.2)

@@ -86,6 +86,11 @@ typedef struct {
     int      sig_slot;
     uint64_t fs_base;
     uint64_t gs_base;
+    /* v0.73: the GS MSR pair this process was suspended with (see
+     * proc_switch_to).  Fresh children do not use it: proc_enter_user_first
+     * sets the pair explicitly before its first iretq. */
+    uint64_t saved_gs_base;
+    uint64_t saved_gs_kbase;
     userspace_t us;
     user_context_t ctx;         /* user registers for the first iretq */
 } proc_t;
@@ -104,6 +109,13 @@ static void wrmsr(uint32_t msr, uint64_t value)
 {
     __asm__ volatile("wrmsr" : : "c"(msr), "a"((uint32_t)value),
                      "d"((uint32_t)(value >> 32)));
+}
+
+static uint64_t rdmsr(uint32_t msr)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
 }
 
 static proc_t *proc_current(void)
@@ -240,23 +252,28 @@ static void proc_switch_to(int next)
     /* The syscall entry reads %gs:8 on the way in, so it must always describe the
      * process that is about to run at CPL=3. */
     ring3_set_kernel_rsp(nx->kstack_top - 64);
-    /* GS/swapgs bookkeeping.
+    /* GS/swapgs bookkeeping (v0.73: save/restore per process).
      *
      * There are two stable states of the GS MSR pair:
      *   user side  (GS_BASE = 0, KERNEL_GS_BASE = &g_ring3_gs): CPL=3, and also
-     *              the first instruction of an int 0x80 handler (that gate does
-     *              not swapgs);
+     *              an int 0x80 handler (that gate does not swapgs);
      *   kernel side(GS_BASE = &g_ring3_gs, KERNEL_GS_BASE = 0): inside a
      *              `syscall`-entered frame, whose epilogue does one swapgs.
-     * A process can only be switched out from inside a `syscall` frame (fork,
-     * wait4, yield and exit are all reached through that gate), so whoever we
-     * switch to must find the *kernel side* pair - otherwise its final swapgs
-     * delivers the wrong base to CPL=3 and the next `syscall` loads rsp from
-     * linear address 8 (observed: RSP = 0xf000ff53f000e2c3, the real-mode IVT).
-     * That is exactly what a child exiting through int 0x80 leaves behind, so
-     * normalise the pair on every switch instead of trusting the leaver. */
-    wrmsr(IA32_GS_BASE, ring3_gs_block());
-    wrmsr(IA32_KERNEL_GS_BASE, 0);
+     * A switch can now happen from either state:
+     *   - from a syscall-gate frame (fork, wait4, yield, exit): kernel side;
+     *   - from an int 0x80 frame: user side;
+     *   - from the timer ISR that preempted a ring-3 process (no swapgs):
+     *     the suspended process resumes with an iretq straight back to CPL=3,
+     *     so it needs the user-side pair back.
+     * Whoever resumes continues the instruction stream it was suspended in,
+     * so save the outgoing pair and restore the incoming one.  Forcing the
+     * kernel-side pair on every switch made a preempted CPL=3 process resume
+     * with GS_BASE=&g_ring3_gs; its next `syscall` then swapgs'd to
+     * GS_BASE=0 and loaded rsp from %gs:8 = linear address 8. */
+    prev->saved_gs_base = rdmsr(IA32_GS_BASE);
+    prev->saved_gs_kbase = rdmsr(IA32_KERNEL_GS_BASE);
+    wrmsr(IA32_GS_BASE, nx->saved_gs_base);
+    wrmsr(IA32_KERNEL_GS_BASE, nx->saved_gs_kbase);
     /* Every kernel stack is identity mapped in every address space (the user PML4
      * shares the whole kernel half), so the CR3 switch can happen before the stack
      * switch. */
