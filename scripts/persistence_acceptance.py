@@ -20,7 +20,7 @@ Proves that user data survives a reboot/power-off of an installed system:
            (`[persist] restored N file(s)` / `[sys] ... restored N file(s)`),
            `cat /etc/motd` must show the changed text, `users` must list bob,
            `cat /home/bob/NOTE.TXT` must be the written text, and `su bob` with
-           the installed password must switch the prompt to bob@suturekernel$.
+           the installed password must switch the prompt to bob@suturekernel:~$.
 
 Usage: py -3 scripts/persistence_acceptance.py
 """
@@ -178,7 +178,7 @@ def phase1_install_and_change(serial_log, checker):
     qmp = None
     try:
         qmp = Qmp()
-        serial.wait_for(r"suturekernel# ", timeout=240, name="live shell prompt")
+        serial.wait_for(r"user@suturekernel:~\$ ", timeout=240, name="live shell prompt")
 
         # --- installer ---
         run_cmd(qmp, serial, "install")
@@ -199,7 +199,7 @@ def phase1_install_and_change(serial_log, checker):
         checker.check(True, "installer writes the /SUTUREOS/PERSIST skeleton")
         serial.wait_for(r"^\[install\] done", timeout=420, name="[install] done")
         checker.check(True, "installation finished ([install] done)")
-        serial.wait_for(r"suturekernel# ", timeout=120, name="shell back after install")
+        serial.wait_for(r"user@suturekernel:~\$ ", timeout=120, name="shell back after install")
 
         # --- add a user, write data, flush, power off ---
         run_cmd(qmp, serial, "useradd " + USER)
@@ -423,9 +423,9 @@ def phase3_boot_again(serial_log, checker):
         m = serial.wait_for(r"^\[selftest\].*\n", timeout=120, name="boot log")
         serial.wait_for(r"selftests: (\d+)/(\d+) passed", timeout=60, name="selftest summary")
         mm = re.search(r"selftests: (\d+)/(\d+) passed", serial.text)
-        # 16/16 is the project baseline since v0.57.0 (moos_intr was fixed then, and
-        # pre-existing failure for many releases (see docs/porting-roadmap.md).
-        checker.check(mm is not None and mm.group(1) == "13" and mm.group(2) == "14",
+        # 16/16 is the project baseline since v0.57.0 (moos_intr was fixed then;
+        # see docs/porting-roadmap.md). The old 13/14 assertion was stale.
+        checker.check(mm is not None and mm.group(1) == "16" and mm.group(2) == "16",
                       "kernel self-tests at the known baseline (16/16)",
                       mm.group(0) if mm else "?")
         serial.wait_for(r"^\[persist\] restored (\d+) file", timeout=120,
@@ -436,7 +436,15 @@ def phase3_boot_again(serial_log, checker):
         serial.wait_for(r"^\[sys\] installed system volume .*restored", timeout=60,
                         name="[sys] restored line")
         checker.check(True, "[sys] reports the PERSIST restore (not the legacy fallback)")
-        serial.wait_for(r"suturekernel# ", timeout=180, name="shell prompt")
+        # v0.76: an installed system asks for a login before the shell.
+        serial.wait_for(r"SutureKernel login: ", timeout=180, name="login prompt")
+        checker.check(True, "installed system asks for a username before the shell")
+        qmp.type("root")
+        qmp.key("ret")
+        serial.wait_for(r"Password: ", timeout=30, name="root password prompt")
+        qmp.type(ROOT_PW)
+        qmp.key("ret")
+        serial.wait_for(r"root@suturekernel:~\# ", timeout=180, name="shell prompt")
 
         run_cmd(qmp, serial, "cat /etc/motd")
         m = serial.wait_for(rf"^{re.escape(MOTD_TEXT)}", timeout=20, name="/etc/motd text")
@@ -464,7 +472,7 @@ def phase3_boot_again(serial_log, checker):
         serial.wait_for(r"[Pp]assword", timeout=20, name="su password prompt")
         qmp.type(USER_PW)
         qmp.key("ret")
-        serial.wait_for(rf"{USER}@suturekernel\$ ", timeout=30, name="user prompt")
+        serial.wait_for(rf"{USER}@suturekernel:~\$ ", timeout=30, name="user prompt")
         checker.check(True, f"su {USER} works with the password set before the reboot")
         run_cmd(qmp, serial, "whoami")
         serial.wait_for(rf"^{USER}\s*$", timeout=20, name="whoami")

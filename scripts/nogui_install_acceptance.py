@@ -70,7 +70,7 @@ def main() -> int:
         m = serial.wait_for(r"GUI/extra features: (\w+)", timeout=15, name="gui answer")
         c.check(m.group(1) == "no", "installer recorded the GUI answer as no", m.group(1))
         serial.wait_for(r"^\[install\] done \(drive (\d+),", timeout=900, name="[install] done")
-        serial.wait_for(r"suturekernel# ", timeout=120, name="prompt after install")
+        serial.wait_for(r"user@suturekernel:~\$ ", timeout=120, name="prompt after install")
     finally:
         try:
             qmp.quit()
@@ -122,7 +122,7 @@ def main() -> int:
         qmp.type("root"); qmp.key("ret")
         serial.wait_for(r"Password: ", timeout=20, name="password prompt")
         qmp.type(ROOT_PW); qmp.key("ret")
-        serial.wait_for(r"suturekernel# ", timeout=60, name="root shell")
+        serial.wait_for(r"root@suturekernel:~\# ", timeout=60, name="root shell")
         c.check(True, "root logged in with the installer password")
 
         def run(cmd):

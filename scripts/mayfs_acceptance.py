@@ -137,7 +137,7 @@ def start_qemu(serial, extra, port):
 def wait_prompt(q, timeout=150, path=SERIAL):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if 'suturekernel# ' in read_log(path):
+        if 'user@suturekernel:~$ ' in read_log(path):
             return True
         time.sleep(0.4)
     return False

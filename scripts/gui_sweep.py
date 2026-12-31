@@ -52,6 +52,10 @@ SUITE = [
     ('gui_wheel_acceptance.py', 'wheel'),
     ('gui_vsync_present_acceptance.py', 'vsync_present'),
     ('gui_keyowners_acceptance.py', 'keyowners'),
+    # v0.77: terminal theme (bright-green prompt, white input, blue output,
+    # red errors, bright-cyan system information) on the pure console AND in
+    # the new desktop terminal app (7th registry row, host "suture").
+    ('terminal_theme_acceptance.py', 'term_theme'),
     ('gui_menu_scroll_acceptance.py', 'menuscroll'),
     ('desktop_acceptance.py', 'desktop'),
     ('gui_apps_content_acceptance.py', 'apps_content'),

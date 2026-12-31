@@ -34,6 +34,11 @@ static struct flanterm_context *term_ctx = NULL;
 static uint32_t term_default_fg = 0xFFFFFF;
 static uint32_t term_default_bg = 0x000000;
 
+/* Current text colour of the flanterm stream (v0.77 terminal theme). The CJK
+ * overlay paints its glyphs itself, so it has to remember the colour it was
+ * drawn with; flanterm keeps the colour for the 8x16 cells on its own. */
+static uint32_t term_cur_fg = 0xFFFFFFu;
+
 /* Framebuffer pixel format: 32 bpp xRGB8888, i.e. 8 bit per channel with
  * red << 16, green << 8, blue << 0. */
 #define TERM_RED_MASK_SIZE    8
@@ -261,6 +266,7 @@ struct cjk_overlay_entry {
     uint16_t x;
     uint16_t y;
     uint32_t cp;
+    uint32_t fg;      /* v0.77: colour at draw time, reused on scroll repaint */
 };
 static struct cjk_overlay_entry g_cjk_overlay[CJK_OVERLAY_MAX];
 static uint32_t g_cjk_overlay_count;
@@ -276,7 +282,7 @@ static void cjk_overlay_repaint(void) {
         cjk16_draw(fb, (uint32_t)pitch, (uint32_t)w, (uint32_t)h,
                    (int)ox + (int)e->x * (int)cw,
                    (int)oy + (int)e->y * (int)ch, e->cp,
-                   term_default_fg, term_default_bg);
+                   e->fg, term_default_bg);
     }
 }
 
@@ -298,7 +304,7 @@ static void cjk_overlay_clear(void) {
     g_cjk_overlay_count = 0;
 }
 
-static void cjk_overlay_add(uint32_t x, uint32_t y, uint32_t cp) {
+static void cjk_overlay_add(uint32_t x, uint32_t y, uint32_t cp, uint32_t fg) {
     if (g_cjk_overlay_count >= CJK_OVERLAY_MAX) {
         /* drop the oldest quarter, keep the newest text */
         const uint32_t drop = CJK_OVERLAY_MAX / 4;
@@ -309,6 +315,7 @@ static void cjk_overlay_add(uint32_t x, uint32_t y, uint32_t cp) {
     g_cjk_overlay[g_cjk_overlay_count].x = (uint16_t)x;
     g_cjk_overlay[g_cjk_overlay_count].y = (uint16_t)y;
     g_cjk_overlay[g_cjk_overlay_count].cp = cp;
+    g_cjk_overlay[g_cjk_overlay_count].fg = fg;
     g_cjk_overlay_count++;
 }
 
@@ -339,8 +346,8 @@ static void term_blit_cjk(uint32_t cp, uint32_t before_cols, uint32_t before_row
     flanterm_flush(term_ctx);
     cjk16_draw(fb, (uint32_t)pitch, (uint32_t)w, (uint32_t)h,
                (int)ox + gx * (int)cw, (int)oy + gy * (int)ch, cp,
-               term_default_fg, term_default_bg);
-    cjk_overlay_add((uint32_t)gx, (uint32_t)gy, cp);
+               term_cur_fg, term_default_bg);
+    cjk_overlay_add((uint32_t)gx, (uint32_t)gy, cp, term_cur_fg);
     /* Cursor: flanterm repaints it on its next flush, which now happens before
      * the next blit, so the cursor stays visible without erasing the glyph. */
 }
@@ -378,6 +385,37 @@ static void term_feed(uint8_t b) {
     cjk_seq_need = 0;
     cjk_seq_len = 0;
     term_blit_cjk(cp, 0, 0);
+}
+
+/* v0.77: foreground colour for subsequent output. flanterm implements SGR
+ * 38;2 (truecolor foreground), so the RGB value reaches the framebuffer
+ * exactly; the sequence is fed to flanterm directly and never goes through
+ * console_putc(), which keeps serial logs plain text. */
+void term_set_fg(uint32_t rgb)
+{
+    char seq[24];
+    int n = 0;
+    static const char digits[] = "0123456789";
+    int r, g, b;
+    if (term_ctx == NULL) return;
+    rgb &= 0xFFFFFFu;
+    if (rgb == term_cur_fg) return;
+    term_cur_fg = rgb;
+    r = (int)((rgb >> 16) & 0xFFu);
+    g = (int)((rgb >> 8) & 0xFFu);
+    b = (int)(rgb & 0xFFu);
+    seq[n++] = 0x1B; seq[n++] = '['; seq[n++] = '3'; seq[n++] = '8';
+    seq[n++] = ';'; seq[n++] = '2'; seq[n++] = ';';
+    if (r >= 100) seq[n++] = digits[r / 100];
+    if (r >= 10) seq[n++] = digits[(r / 10) % 10];
+    seq[n++] = digits[r % 10]; seq[n++] = ';';
+    if (g >= 100) seq[n++] = digits[g / 100];
+    if (g >= 10) seq[n++] = digits[(g / 10) % 10];
+    seq[n++] = digits[g % 10]; seq[n++] = ';';
+    if (b >= 100) seq[n++] = digits[b / 100];
+    if (b >= 10) seq[n++] = digits[(b / 10) % 10];
+    seq[n++] = digits[b % 10]; seq[n++] = 'm';
+    flanterm_write(term_ctx, seq, (size_t)n);
 }
 
 void term_putc(char c)

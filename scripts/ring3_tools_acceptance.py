@@ -227,7 +227,7 @@ def main():
     q = None
     try:
         q = Qmp(QMP_PORT)
-        if wait_log('suturekernel# ', timeout=180) < 0:
+        if wait_log('user@suturekernel:~$ ', timeout=180) < 0:
             raise RuntimeError('kernel shell prompt never appeared')
 
         # ---- 2. enter the ring-3 shell ---------------------------------------

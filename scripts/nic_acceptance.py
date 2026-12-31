@@ -104,7 +104,7 @@ def run_one(chip):
         # Wait for the shell prompt (the boot self tests take a while under TCG).
         deadline = time.time() + 150
         while time.time() < deadline:
-            if 'suturekernel# ' in read_log():
+            if 'user@suturekernel:~$ ' in read_log():
                 break
             time.sleep(1.0)
         else:

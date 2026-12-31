@@ -203,7 +203,7 @@ def main():
 
         deadline = time.time() + 150
         while time.time() < deadline:
-            if 'suturekernel# ' in log_text():
+            if 'user@suturekernel:~$ ' in log_text():
                 break
             time.sleep(1.0)
         else:

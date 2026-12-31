@@ -30,6 +30,7 @@
 #include <stitch/string.h>
 #include "term.h"
 #include "sutureos/kernel_name.h"
+#include <sutureos/term_theme.h>
 
 #ifdef SUTUREOS_CORE_PROFILE
 #define KC_DISTRO 0
@@ -47,6 +48,13 @@
  * lands straight in a shell for trying the system out, like a live CD. */
 static int kc_installed_boot;
 void sutureboot_set_installed(int on) { kc_installed_boot = on ? 1 : 0; }
+/* v0.77: prompt builder asks whether this boot came from an installed volume. */
+int sutureboot_installed(void) { return kc_installed_boot; }
+
+/* v0.77 terminal theme: foreground colour control (arch/x86_64/serial.c).
+ * console_set_fg() only affects the framebuffer terminal; serial logs stay
+ * plain text so every existing serial assertion keeps matching. */
+extern void console_set_fg(uint32_t rgb);
 
 extern int      mbos_kbd_poll(void);
 extern int      mbos_kbd_decode(uint8_t scancode);
@@ -109,10 +117,17 @@ static void kc_puts(const char *s) { console_puts(s); }
  * The core image has no distribution shell, so it always uses the root form. */
 static void kc_prompt(void)
 {
+    /* v0.77: the prompt is bright green; whatever the user types next is white. */
+    console_set_fg(TERM_THEME_PROMPT);
 #if KC_DISTRO
-    if (g_shell.prompt[0]) { kc_puts(g_shell.prompt); return; }
+    if (g_shell.prompt[0]) {
+        kc_puts(g_shell.prompt);
+        console_set_fg(TERM_THEME_INPUT);
+        return;
+    }
 #endif
     kc_puts("suturekernel# ");
+    console_set_fg(TERM_THEME_INPUT);
 }
 
 static int kc_strcmp(const char *a, const char *b)
@@ -215,25 +230,40 @@ static int kc_dispatch(const char *line)
         {
             int rc = shell_process_line(orig);
             if (rc < 0) {
+                console_set_fg(TERM_THEME_ERROR);
                 kc_puts("SutureKernel: '"); kc_puts(cmd);
                 kc_puts("' failed in the SutureOS userland shell\n");
             }
+            return rc;
         }
     }
 #else
     else if (kc_distro_only(cmd)) {
+        console_set_fg(TERM_THEME_ERROR);
         kc_puts("SutureKernel: '"); kc_puts(cmd); kc_puts("' is not available: ");
         kc_puts("this is the SutureKernel core image (no desktop, no SutureOS shell,\n");
         kc_puts("no userland or in-kernel applications are linked).\n");
         kc_puts("Use a SutureOS distribution image for GUI/desktop/app commands.\n");
         return -1;
     } else {
+        console_set_fg(TERM_THEME_ERROR);
         kc_puts("unknown command: "); kc_puts(cmd); kc_puts(" (type 'help')\n");
         return -1;
     }
 #endif
     return 0;
 }
+
+#if KC_DISTRO
+/* v0.77: the desktop terminal (kernel/shell/guiterm.c) runs a command line
+ * through the very same dispatcher the kernel console uses: the built-in
+ * console commands (help/version/uptime/freemem/echo/clear) plus everything
+ * the distribution shell handles. */
+int suturekernel_exec_line(const char *line)
+{
+    return kc_dispatch(line);
+}
+#endif
 
 /* Login gate for an installed system: ask for the account name and its
  * password the installer recorded, and only then let the console run commands.
@@ -259,6 +289,7 @@ static void kc_login_gate(void)
 
     for (;;) {
         user[0] = '\0';
+        console_set_fg(TERM_THEME_INFO);
         if (login_read_line("SutureKernel login: ", user, sizeof(user), 0) < 0)
             continue;
         if (!user[0]) { console_puts("\n"); continue; }
@@ -269,6 +300,7 @@ static void kc_login_gate(void)
         /* Needs a password: ask for it (never echoed). */
         for (tries = 0; tries < 3; tries++) {
             pass[0] = '\0';
+            console_set_fg(TERM_THEME_INFO);
             if (login_read_line("Password: ", pass, sizeof(pass), 1) < 0) break;
             if (login_authenticate(user, pass) == 0) {
                 int i;
@@ -277,6 +309,7 @@ static void kc_login_gate(void)
                 return;
             }
             { int i; for (i = 0; i < (int)sizeof(pass); i++) pass[i] = 0; }
+            console_set_fg(TERM_THEME_ERROR);
             console_puts("Login incorrect\n");
         }
         console_puts("\n");
@@ -299,7 +332,15 @@ void suturekernel_console(void)
     term_clear_full();
 
     kc_login_gate();
+#if KC_DISTRO
+    /* v0.77: the session starts in the identity's home directory, which the
+     * prompt shows as ~ (installed system: the logged-in account; live ISO:
+     * the default "user"). */
+    { extern void shell_enter_home(void); shell_enter_home(); }
+#endif
 
+    /* System information above the prompt is bright cyan (the theme's "info"). */
+    console_set_fg(TERM_THEME_INFO);
     console_puts("SutureKernel console - type 'help' for commands\n");
     kc_puts(SUTUREKERNEL_BANNER);
     console_puts("\n");
@@ -319,6 +360,9 @@ void suturekernel_console(void)
         if (c == '\r' || c == '\n') {
             console_putc('\n');
             line[n] = '\0';
+            /* v0.77: command output is blue; a failing command's message is
+             * recoloured red by the shell classifier / the error paths. */
+            console_set_fg(TERM_THEME_OUTPUT);
             (void)kc_dispatch(line);
             n = 0;
 #if KC_DISTRO

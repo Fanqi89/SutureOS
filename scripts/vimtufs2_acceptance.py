@@ -185,7 +185,7 @@ def boot_and_type(disks, commands, log_rel, port):
 
             deadline = time.time() + 120
             while time.time() < deadline:
-                if 'suturekernel# ' in read_log(log_abs):
+                if 'user@suturekernel:~$ ' in read_log(log_abs):
                     break
                 time.sleep(0.4)
             else:
@@ -344,7 +344,7 @@ def checks_primary(log):
                    re.search(r'cat: /mnt/v2/NOFILE\.TXT: no such file or directory',
                              log) is not None))
     checks.append(('no unexpected cpu exception after the shell started',
-                   'unexpected cpu exception' not in log.split('suturekernel# ')[-1]))
+                   'unexpected cpu exception' not in log.split('user@suturekernel:~$ ')[-1]))
     check_common(log, checks)
     check_host_verifier('build/vimtufs2.img', None, checks)
     return checks

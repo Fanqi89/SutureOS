@@ -139,7 +139,7 @@ def main():
             q.hmp('mouse_button 0')
             time.sleep(0.35)
 
-        if not wait_for('suturekernel#', 180):
+        if not wait_for('user@suturekernel:~$', 180):
             print('[wlwin] shell prompt never appeared')
             return 1
         time.sleep(0.5)

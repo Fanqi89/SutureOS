@@ -104,7 +104,7 @@ def main():
     try:
         deadline = time.time() + 75
         while time.time() < deadline:
-            if 'suturekernel# ' in logtext():
+            if 'user@suturekernel:~$ ' in logtext():
                 break
             time.sleep(0.4)
         q = Qmp(QMP_PORT)

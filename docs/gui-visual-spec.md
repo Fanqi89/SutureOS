@@ -149,3 +149,86 @@ scripts/gui_sweep.py 全量回归。
 - 玻璃风格的 backdrop 只看与窗口相交的下层窗口；最大化/还原过渡期间的下层窗口不参与采样。
 - 图标随风格换（玻璃=伪 3D 盘、扁平/高对比=平板+白字形），但字形集合是同一套。
 - 动画开关只在本次会话生效，不写入 `SHELL.CFG`。
+
+# 桌面终端与终端主题（v0.77）
+
+## 颜色 token
+
+纯终端（内核控制台、发行版 shell）与桌面终端（Rust 窗口）共用同一组颜色，唯一来源
+`include/sutureos/term_theme.h`；Rust 侧的镜像常量在 `rust/suture-gui/src/apps.rs`
+（`TM_COL_*`），改动必须两处同步。
+
+| 用途 | 常量 | 值 | 出现在哪里 |
+|---|---|---|---|
+| 提示符 | `TERM_THEME_PROMPT` | `0x33FF66` 亮绿 | 控制台与桌面终端的 `name@host:cwd$` |
+| 用户输入 | `TERM_THEME_INPUT` | `0xFFFFFF` 白 | 提示符之后键入的字符 |
+| 命令输出 | `TERM_THEME_OUTPUT` | `0x5B8CFF` 蓝 | 回车后到命令结束的全部输出 |
+| 报错 | `TERM_THEME_ERROR` | `0xFF4D4F` 红 | 分类器判为错误行、白名单拒绝行 |
+| 系统信息 | `TERM_THEME_INFO` | `0x2DE2FF` 亮青 | banner、`help` 标题、登录门提示、终端欢迎行 |
+
+颜色只作用于屏幕：`term_set_fg()` 把 flanterm 的 SGR `38;2;r;g;b` 直接写进 flanterm
+句柄，**不经过 `console_putc()`**，所以串口日志和日志环仍是纯文本（`grep` 串口日志不会
+碰到转义序列）。GUI 占用帧缓冲期间 `console_set_fg()` 只记住值不发送，
+`console_screen_enable(1)` 回到终端时把记住的颜色补发。
+
+## 提示符格式
+
+`user@host:cwd$`，root 为 `#`：
+
+| 场景 | 提示符 |
+|---|---|
+| ISO 安装镜像（免登录） | `user@suturekernel:~$ ` |
+| 已安装系统，普通用户 | `fanqi@suturekernel:~$ ` |
+| 已安装系统，root | `root@suturekernel:~# ` |
+| 桌面终端（普通用户 / root） | `user@suture:~$ ` / `root@suture:~# ` |
+| 独立内核核心（无发行版 shell） | `suturekernel# ` |
+| 当前目录不在 home | `user@suturekernel:/mnt/fat$ ` |
+
+唯一生成点是 `shell_format_prompt(out, cap, host)`；主机名由调用方给（控制台
+`suturekernel`、桌面终端 `suture`），用户名与 `$`/`#` 来自 `login_session_user()` /
+`login_session_uid()`，`cwd` 恰好等于该身份 home 时显示 `~`（子目录显示绝对路径，
+不缩写 `~/x`）。`shell_set_cwd()` 每次改目录都刷新提示符；`shell_enter_home()` 在控制台
+启动、登录门通过、`login_switch()` 成功后把 cwd 置到该身份的 home。
+
+## 桌面终端窗口
+
+| 项 | 值 |
+|---|---|
+| 窗口槽 | 6（`WINS` 7，最后一个） |
+| 几何 | `x=232, y=132, w=560, h=400`（`win6()`），默认 `open=false` |
+| 标题 / accent | 「终端」 / `ACC_TERM = 0x36d399`（青绿） |
+| 图标字形 | `>_`（22 px 菜单与 14 px 标题栏同一函数 `draw_app_icon`） |
+| 键盘归属 | `KEY_OWNERS` 第 5 项 → `KeySink::Term`（启动日志 `key owners=5 mask=124`） |
+| 开始菜单 | 第 7 行「终端」（注册表 8 行：6 窗口 + 终端 + 退出到终端） |
+
+窗口体：深色屏体 + 120 行 × 140 字节静态回滚（满则丢最旧）+ 底部块光标；提示符画亮绿、
+键入画白，捕获到的输出按行用记录的颜色绘制（蓝/红/亮青）。欢迎两行
+`SutureOS 桌面终端` 与 `输入 help 查看可用命令` 用亮青。窗口默认关闭，所以默认桌面
+截图逐像素不变（外观基线不因它移动）。
+
+## 输出分类规则
+
+`shell_puts()` / `shell_printf()` 每调用一次算一条消息（实际是一行）：
+
+1. 没有换行 → 交互提示或半行写，**保持调用者设置的颜色**（例如 `login_read_line`
+   提示后接白色输入）；
+2. 零失败摘要 → 蓝：含 ` 0 failed`、` 0 failure`、` 0 FAIL`、`fail=0`、`FAIL=0`；
+3. `PASS` 且不含 `FAIL`/`fail` → 蓝；
+4. 命中错误词表（`FAIL`/`fail`/`error`/`cannot`/`not found`/`denied`/`invalid`/
+   `Usage:`/`timeout`/`unsupported`/`WARNING`/`no space` …）→ 红；
+5. 其余 → 蓝。
+
+命令自己 dump 用户数据时不参与分类：`cat` 只走 `shell_putc`，`hexdump` / `grep`
+打印数据本体期间置 `g_shell_no_classify`。桌面终端拿到的是分类后的颜色（捕获钩子
+`g_console_capture` 带 `fg` 参数），行颜色取该行首个非空白字符时的前景色。
+
+## 桌面终端命令白名单
+
+命令在 `gui_term_run()` 经 `suturekernel_exec_line()` 执行，执行上下文是 int 0x80
+GUI 桥（关中断），因此只允许非阻塞、非交互、不切换桌面的命令：
+`ls cd pwd cat write append hexdump wc head tail grep stat sync persist ps whoami id
+users date uname free df mount umount cpus log mouseinfo echo version uptime freemem
+fdpass shmtest unixtest sudotest`，以及内建 `help` / `clear`。白名单之外红字两条：
+`term: '<cmd>' is not available in the desktop terminal` /
+`term: use the system console for this command`。每次执行都在串口留
+`[gui-term] exec <cmd> rc=N lines=M` 作为审计证据。

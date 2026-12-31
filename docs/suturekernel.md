@@ -29,7 +29,8 @@
 * 拥有 SutureKernel 自己的终端：flanterm 帧缓冲渲染 + CJK 16×16 点阵
   （`kernel/term/{term.c,cjk16.c,log_ring.c}` 与 vendored flanterm）。
 * 行编辑器：可打印 ASCII、Backspace、Enter、Ctrl+C、Ctrl+L；提示符
-  `suturekernel# `。
+  `suturekernel# `（核心版）；完整版跟随登录身份，形如 `user@suturekernel:~$ ` /
+  `root@suturekernel:~# `（v0.77 起，配色见 `include/sutureos/term_theme.h`）。
 * 键盘输入来自核心键盘驱动（PS/2 + USB HID 注入的扫描码路径）。
 * 内建命令（纯内核服务实现）：`help`、`version`、`uptime`、`freemem`、
   `clear`、`echo`、`reboot`、`shutdown`。

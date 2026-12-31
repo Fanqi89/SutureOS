@@ -165,10 +165,18 @@ def main():
           '%s vs %s' % (term.size if term else None, (fw, fh)))
     if term is not None:
         px = term.load()
+        # v0.77 terminal theme: the banner / system information is bright cyan
+        # (0x2DE2FF), the prompt is bright green and the typed text is white.
+        # Count any of those instead of only near-white pixels.
+        THEME = ((0x2D, 0xE2, 0xFF), (0x33, 0xFF, 0x66), (0xFF, 0xFF, 0xFF))
+
+        def theme_px(rgb):
+            return any(all(abs(rgb[k] - c[k]) <= 8 for k in range(3)) for c in THEME)
+
         bright = sum(1 for y in range(0, 200) for x in range(0, min(fw, 900))
-                     if px[x, y][0] > 180 and px[x, y][1] > 180)
-        check('the boot banner is drawn on the virtio scanout', bright > 500,
-              '%d bright pixels in the top band' % bright)
+                     if theme_px(px[x, y]))
+        check('the boot banner is drawn on the virtio scanout in the terminal theme',
+              bright > 500, '%d theme-coloured pixels in the top band' % bright)
 
     # ---- 3. the desktop lands on the same scanout ---------------------------
     check('startgui started the Rust shell', '[gui-shell] shell: loop' in text,

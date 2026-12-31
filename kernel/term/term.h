@@ -18,6 +18,10 @@ void     term_puts(const char *s);
 void     term_clear(void);
 void     term_clear_full(void);   /* clear + repaint every cell (a real wipe) */
 void     term_refresh(void);
+/* Foreground colour for everything written from now on (0x00RRGGBB).
+ * Implemented as an ANSI SGR 38;2 sequence fed straight to flanterm, so it
+ * never reaches the serial log. No-op before initialisation. */
+void     term_set_fg(uint32_t rgb);
 uint32_t term_cols(void);
 uint32_t term_rows(void);
 uint32_t term_fg(void);                 /* current default fg (0x00RRGGBB) */

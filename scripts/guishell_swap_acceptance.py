@@ -192,7 +192,7 @@ def main():
             q.hmp('screendump ' + path)
             time.sleep(0.8)
 
-        if not wait_for(lambda t: 'suturekernel# ' in t, 180):
+        if not wait_for(lambda t: 'user@suturekernel:~$ ' in t, 180):
             print('[swap] shell prompt never appeared')
             return 1
         time.sleep(0.5)

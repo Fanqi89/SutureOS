@@ -63,6 +63,13 @@
 #define V64_GUI_WL_COMMIT_COUNT 26u
 #define V64_GUI_PUBLISH_WINDOW 27u
 #define V64_GUI_PUBLISH_SWAP   28u
+/* v0.77: desktop terminal. The command executes in the kernel (guiterm.c); the
+ * bridge carries the line in and the captured output back out. */
+#define V64_GUI_TERM_PROMPT    29u
+#define V64_GUI_TERM_EXEC      30u
+#define V64_GUI_TERM_OUT_COUNT 31u
+#define V64_GUI_TERM_OUT_GET   32u
+#define V64_GUI_TERM_RESET     33u
 
 #define WL_MAX_CONNS 4
 #define WL_MAX_BYTES (320u * 200u * 4u)
@@ -385,6 +392,49 @@ extern const uint32_t g_logo48[48 * 48];
 extern const uint32_t g_logo768[768 * 768];
 
 /* ------------------------------------------------------------ helpers ---- */
+/* ---- v0.77 desktop terminal bridge (kernel/shell/guiterm.c) ---- */
+int gui_term_prompt(char *out, int cap)
+{
+    if (out == NULL || cap <= 0) return 0;
+    return (int)v64(V64_NR_GUI, V64_GUI_TERM_PROMPT, (long)(uintptr_t)out, (long)cap);
+}
+
+int gui_term_run(const char *line)
+{
+    /* apps::tm_submit passes a 160-byte buffer (V64_GUI_TERM_LINE_MAX); the
+     * kernel copies exactly that many bytes from the validated user pointer. */
+    if (line == NULL) return -1;
+    return (int)v64(V64_NR_GUI, V64_GUI_TERM_EXEC, (long)(uintptr_t)line, 0);
+}
+
+int gui_term_out_count(void)
+{
+    return (int)v64(V64_NR_GUI, V64_GUI_TERM_OUT_COUNT, 0, 0);
+}
+
+uint32_t gui_term_out_get(int idx, char *out, int cap)
+{
+    static char tmp[160];
+    const long r = v64(V64_NR_GUI, V64_GUI_TERM_OUT_GET, (long)idx,
+                       (long)(uintptr_t)tmp);
+    if (r <= 0) {
+        if (out != NULL && cap > 0) out[0] = '\0';
+        return 0;
+    }
+    if (out != NULL && cap > 0) {
+        size_t n = strlen(tmp);
+        if ((int)n > cap - 1) n = (size_t)(cap - 1);
+        memcpy(out, tmp, n);
+        out[n] = '\0';
+    }
+    return (uint32_t)r;
+}
+
+void gui_term_reset(void)
+{
+    (void)v64(V64_NR_GUI, V64_GUI_TERM_RESET, 0, 0);
+}
+
 static int local_hhmm(int utc_hhmm)
 {
     int minutes = (utc_hhmm / 100) * 60 + utc_hhmm % 100;

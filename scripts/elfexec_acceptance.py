@@ -472,12 +472,12 @@ def after_command(log, command):
     a command is exactly that command's output - the only reliable way to say
     "this line came from that command" in one flat transcript.
     """
-    marker = 'suturekernel# ' + command
+    marker = 'user@suturekernel:~$ ' + command
     idx = log.find(marker)
     if idx < 0:
         return ''
     rest = log[idx + len(marker):]
-    end = rest.find('suturekernel# ')
+    end = rest.find('user@suturekernel:~$ ')
     return rest if end < 0 else rest[:end]
 
 
@@ -496,7 +496,7 @@ def all_echoes_typed(log):
     dropped and a command is silently mangled (observed once: `ls /mnt/fat/...`
     arrived as `t/system/bin/hello`). A mangled run says nothing about the
     kernel, so the gate retries instead of reporting a false FAIL."""
-    return all('suturekernel# ' + c in log for c in gate_commands())
+    return all('user@suturekernel:~$ ' + c in log for c in gate_commands())
 
 
 def run_qemu(iso, monitor_port, after_keys, key_delay=KEY_DELAY_MS):
@@ -535,7 +535,7 @@ def gate_checks(log, man):
     expected_csum2 = man.get('data2_csum', '')
     expected_size = man.get('data_size', 0)
     expected_size2 = man.get('data2_size', 0)
-    check('guest reached the shell prompt', 'suturekernel# ' in log)
+    check('guest reached the shell prompt', 'user@suturekernel:~$ ' in log)
     check('no kernel PANIC',
           'PANIC' not in log.upper().replace('NO PANIC', ''))
     check('the FAT32 volume is mounted at %s' % MOUNT_POINT,
@@ -676,12 +676,12 @@ def main():
             print('[elfexec] attempt %d/%d' % (attempt, attempts))
         log, r = run_qemu(iso, args.monitor_port, args.after_keys,
                           args.key_delay)
-        if 'suturekernel# ' not in log:
+        if 'user@suturekernel:~$ ' not in log:
             print('[elfexec] QEMU did not reach the shell prompt')
             continue
         if not all_echoes_typed(log):
             missing = [c for c in gate_commands()
-                       if 'suturekernel# ' + c not in log]
+                       if 'user@suturekernel:~$ ' + c not in log]
             print('[elfexec] typed commands were mangled (lost keys): %r - '
                   'this is a host/guest timing issue, not a kernel verdict'
                   % (missing,))

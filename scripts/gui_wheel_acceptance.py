@@ -12,7 +12,7 @@ nibble each frame:
     proves BOTH directions (z=+1, z=-1, accumulation) - needed because QEMU's
     PS/2 model only injects wheel-up, never wheel-down,
   * with the start menu open a notch scrolls it one row
-        (wheel-up -> "wheel 1 menu=1" -> "menu scroll 0 1"),
+        (wheel-up -> "wheel 1 menu=1" -> "menu scroll 0 2"),
   * with the picture viewer focused a notch browses the previous/next file
         (wheel-up -> "image shift 2" -> "image: loaded IMG.QOI"),
   * no kernel PANIC.
@@ -221,9 +221,9 @@ def main():
     check('the shell consumes wheel notches', 'wheel -1 menu=1' in text,
           'wheel lines: %d' % text.count('[gui-shell] wheel'))
     check('a wheel notch scrolls the open menu',
-          'menu scroll 1 1' in text and 'menu scroll 0 1' in text,
+          'menu scroll 1 2' in text and 'menu scroll 0 2' in text,
           'scroll 1 x%d / scroll 0 x%d'
-          % (text.count('menu scroll 1 1'), text.count('menu scroll 0 1')))
+          % (text.count('menu scroll 1 2'), text.count('menu scroll 0 2')))
     check('with the picture viewer focused the wheel browses files',
           'wheel -1 menu=0' in text and 'image shift 2' in text,
           'image shift 2 x%d' % text.count('image shift 2'))
@@ -233,14 +233,14 @@ def main():
           % (text.count('image: loaded IMG.BMP'), text.count('image: loaded IMG.QOI')))
     check('no kernel PANIC', 'PANIC' not in text)
 
-    # the paged menu really shows the 7th row in the last visible slot
+    # the paged menu really shows the terminal row (7th) in the last visible slot
     img = load(SHOT)
     px = img.load()
-    grey = accent_pixels(px, MENU_X + 16, MENU_ITEMS_Y + 5 * MENU_ROW_H,
+    term = accent_pixels(px, MENU_X + 16, MENU_ITEMS_Y + 5 * MENU_ROW_H,
                          MENU_X + 60, MENU_ITEMS_Y + 6 * MENU_ROW_H,
-                         (0x8b, 0x94, 0xa6))
-    check('the paged scroll was on the screen (7th row in the last slot)',
-          grey > 60, 'grey px %d' % grey)
+                         (0x36, 0xd3, 0x99))
+    check('the paged scroll was on the screen (terminal row in the last slot)',
+          term > 60, 'term px %d' % term)
 
     ok = sum(1 for _, c, _ in checks if c)
     print('\nchecks=%d ok=%d fail=%d' % (len(checks), ok, len(checks) - ok))

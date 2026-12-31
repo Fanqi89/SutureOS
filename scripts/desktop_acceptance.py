@@ -187,7 +187,7 @@ def main():
             q.hmp('mouse_button 0')
             time.sleep(0.35)
 
-        if not wait_for('suturekernel#', 180):
+        if not wait_for('user@suturekernel:~$', 180):
             print('[desktop] shell prompt never appeared')
             return 1
         time.sleep(0.5)
@@ -316,7 +316,7 @@ def main():
         boot = log_text().split('SutureKernel console', 1)[0]
         check('boot enters the kernel console with SutureKernel-only branding',
               'SutureKernel console' in log_text() and
-              'suturekernel# ' in log_text() and
+              'user@suturekernel:~$ ' in log_text() and
               'SutureOS' not in boot)
     finally:
         try:

@@ -26,7 +26,7 @@ pub const TASKBAR_Y: i32 = SCREEN_H - TASKBAR_H;
 const TITLE_H: i32 = 30;
 /* v0.63: one place for the window count. Growing this is still a real change
  * (every window-indexed array below uses it), but no literal 5 is left to find. */
-const WINS: usize = 6;
+const WINS: usize = 7;
 const MENU_W: i32 = 300;
 const MENU_X: i32 = 12;
 /* v0.62: the menu grows with the application registry (4 rows until the Wayland
@@ -256,6 +256,13 @@ const fn win5() -> Win {
     Win { x: 600, y: 210, w: 320, h: 360, nx: 600, ny: 210, nw: 320, nh: 360,
           minimized: false, maximized: false, z: 6, title: "计算器", accent: crate::apps::ACC_CALC, open: false, sox: 0, soy: 0, ax: 600, ay: 210 }
 }
+/* v0.77: 终端 (window 6) - the desktop command terminal. Opens from the start
+ * menu (row 6); centred above the default windows' overlap so typing is easy
+ * to see. */
+const fn win6() -> Win {
+    Win { x: 232, y: 132, w: 560, h: 400, nx: 232, ny: 132, nw: 560, nh: 400,
+          minimized: false, maximized: false, z: 7, title: "终端", accent: crate::apps::ACC_TERM, open: false, sox: 0, soy: 0, ax: 232, ay: 132 }
+}
 
 struct Shell {
     wins: [Win; WINS],
@@ -343,10 +350,11 @@ struct Shell {
     dirty_editor: bool,
     dirty_image: bool,
     dirty_calc: bool,
+    dirty_term: bool,
 }
 
 static mut SHELL: Shell = Shell {
-    wins: [win0(), win1(), win2(), win3(), win4(), win5()],
+    wins: [win0(), win1(), win2(), win3(), win4(), win5(), win6()],
     focus: 1,
     menu_open: false,
     dragging: false,
@@ -410,6 +418,7 @@ static mut SHELL: Shell = Shell {
     dirty_editor: false,
     dirty_image: false,
     dirty_calc: false,
+    dirty_term: false,
 };
 
 // ---------------------------------------------------------------- caches
@@ -1601,7 +1610,7 @@ unsafe fn update_backdrops(sh: &mut Shell) {
         }
         return;
     }
-    let mut order = [0usize, 1, 2, 3, 4, 5];
+    let mut order = [0usize, 1, 2, 3, 4, 5, 6];
     for a in 0..(WINS - 1) {
         for b in (a + 1)..WINS {
             if sh.wins[order[b]].z < sh.wins[order[a]].z {
@@ -2239,14 +2248,15 @@ pub struct MenuRow {
     pub target: MenuTarget,
 }
 
-pub const MENU_ROWS: [MenuRow; 7] = [
+pub const MENU_ROWS: [MenuRow; 8] = [
     MenuRow { label: "系统设置", accent: 0x4f8dff, target: MenuTarget::Window(0) },
     MenuRow { label: "任务管理器", accent: 0x22c1a8, target: MenuTarget::Window(1) },
     MenuRow { label: "图片查看器", accent: 0xf5a524, target: MenuTarget::Window(2) },
     MenuRow { label: "文本编辑器", accent: 0xe05a8a, target: MenuTarget::Window(3) },
     MenuRow { label: "Wayland 客户端", accent: 0x7a5cff, target: MenuTarget::Window(4) },
     MenuRow { label: "计算器", accent: crate::apps::ACC_CALC, target: MenuTarget::Window(5) },
-    /* the 7th row is an action, not a window: it leaves the desktop the same way
+    MenuRow { label: "终端", accent: crate::apps::ACC_TERM, target: MenuTarget::Window(6) },
+    /* the last row is an action, not a window: it leaves the desktop the same way
      * ESC does - this is what makes the menu longer than the panel. */
     MenuRow { label: "退出到终端", accent: 0x8b94a6, target: MenuTarget::ExitToTerminal },
 ];
@@ -2342,6 +2352,7 @@ pub enum KeySink {
     Editor,
     Calc,
     Image,
+    Term,
 }
 
 /// One row of the keyboard-ownership registry.
@@ -2366,13 +2377,15 @@ pub struct KeyOwner {
  *   - `keys` counts how many windows own the keyboard so an acceptance can
  *     assert the table the shell really walks.
  * A window that is NOT in this table is a plain text-input window. */
-pub const KEY_OWNERS: [KeyOwner; 4] = [
+pub const KEY_OWNERS: [KeyOwner; 5] = [
     KeyOwner { slot: 2, accent: crate::apps::ACC_IMAGE, name: "image", sink: KeySink::Image },
     KeyOwner { slot: 3, accent: crate::apps::ACC_EDITOR, name: "editor", sink: KeySink::Editor },
     /* the Wayland compositor view paints client pixels edge to edge and has no
      * text line of its own (its keys go to the client, not to a shell band) */
     KeyOwner { slot: 4, accent: crate::apps::ACC_WAYLAND, name: "wayland", sink: KeySink::None },
     KeyOwner { slot: 5, accent: crate::apps::ACC_CALC, name: "calc", sink: KeySink::Calc },
+    /* v0.77: the desktop terminal consumes every key itself (its own line editor) */
+    KeyOwner { slot: 6, accent: crate::apps::ACC_TERM, name: "term", sink: KeySink::Term },
 ];
 
 /// Registry lookup: (window slot, accent) -> owning row.
@@ -2501,6 +2514,19 @@ fn image_keys(key: i32, ch: i32) -> bool {
     false
 }
 
+/// v0.77: desktop terminal keys (line editor lives in apps::term_key).
+fn term_keys(key: i32, ch: i32) -> bool {
+    if crate::apps::term_key(key, ch) {
+        unsafe {
+            WIN_KEY[6] = i32::MIN;
+        }
+        log2(c"term key", key, ch);
+        true
+    } else {
+        false
+    }
+}
+
 /// v0.64: run the focused window's handler and flag the layer/damage work it
 /// implies. Returns true when the window's pixels changed.
 fn dispatch_owned_key(sh: &mut Shell, owner: &KeyOwner, mods: i32, key: i32,
@@ -2509,6 +2535,7 @@ fn dispatch_owned_key(sh: &mut Shell, owner: &KeyOwner, mods: i32, key: i32,
         KeySink::Editor => editor_keys(mods, key, ch),
         KeySink::Calc => calc_keys(key, ch),
         KeySink::Image => image_keys(key, ch),
+        KeySink::Term => term_keys(key, ch),
         KeySink::None => false,
     };
     if changed {
@@ -2516,6 +2543,7 @@ fn dispatch_owned_key(sh: &mut Shell, owner: &KeyOwner, mods: i32, key: i32,
             KeySink::Editor => sh.dirty_editor = true,
             KeySink::Calc => sh.dirty_calc = true,
             KeySink::Image => sh.dirty_image = true,
+            KeySink::Term => sh.dirty_term = true,
             KeySink::None => {}
         }
     }
@@ -3168,7 +3196,7 @@ fn compose_rect(scene: &mut [u32], wu: usize, sh: &mut Shell, r: Rect, ctx: &Fra
     /* 1. wallpaper */
     copy_wall(&mut s, r);
     /* 2. windows bottom-up (cached body layer + freshly blended shadow) */
-    let mut order = [0usize, 1, 2, 3, 4, 5];
+    let mut order = [0usize, 1, 2, 3, 4, 5, 6];
     for a in 0..(WINS - 1) {
         for b in (a + 1)..WINS {
             if sh.wins[order[b]].z < sh.wins[order[a]].z {
@@ -4311,6 +4339,12 @@ pub unsafe fn shell_step(
         dmg.add(WinSnap::of(&sh.wins[3]).rect().expand(SHADOW_MARGIN));
         sh.dirty_editor = false;
     }
+    if sh.dirty_term && sh.wins[6].open && !sh.wins[6].minimized {
+        /* v0.77: typing / command output changes the terminal window contents
+         * without moving its rectangle - inject its damage explicitly. */
+        dmg.add(WinSnap::of(&sh.wins[6]).rect().expand(SHADOW_MARGIN));
+        sh.dirty_term = false;
+    }
     {
         /* v0.61 statistics: how many 32x32 tiles this frame really touched */
         let tc = dmg.tile_count() as i32;
@@ -4871,6 +4905,7 @@ fn glyph_for_accent(accent: u32) -> i32 {
         0xe05a8a => 3,
         0x7a5cff => 4,
         crate::apps::ACC_CALC => 5,
+        crate::apps::ACC_TERM => 6,
         _ => 0,
     }
 }
@@ -4962,6 +4997,13 @@ fn draw_app_icon(s: &mut Surface<'_>, x: i32, y: i32, size: i32, accent: u32,
                 s.rect_fill(gx - 3, gy + 2, gx - 1, gy + 4, ink, 235);
                 s.rect_fill(gx + 1, gy + 2, gx + 3, gy + 4, ink, 235);
             }
+            6 => {                       /* terminal: chevron + underscore */
+                s.rect_fill(gx - g, gy - 4, gx - g + 2, gy - 2, ink, 255);
+                s.rect_fill(gx - g + 2, gy - 2, gx - g + 4, gy, ink, 255);
+                s.rect_fill(gx - g, gy, gx - g + 2, gy + 2, ink, 255);
+                s.rect_fill(gx - g + 2, gy + 2, gx - g + 4, gy + 4, ink, 255);
+                s.rect_fill(gx, gy + 3, gx + g, gy + 5, ink, 255);
+            }
             _ => {
                 s.round_rect_stroke((gx - g) as f32, (gy - g) as f32,
                                     (gx + g) as f32, (gy + g) as f32, 1.0, ink, 235);
@@ -5018,6 +5060,14 @@ fn draw_app_icon(s: &mut Surface<'_>, x: i32, y: i32, size: i32, accent: u32,
                                  1.0, ink, 235);
                 }
             }
+        }
+        6 => {                       /* terminal: chevron + underscore */
+            s.rect_fill(gx - g, gy - g + 1, gx - g + 2, gy - g + 3, ink, 255);
+            s.rect_fill(gx - g + 2, gy - g + 3, gx - g + 4, gy - g + 5, ink, 255);
+            s.rect_fill(gx - g + 4, gy - g + 5, gx - g + 6, gy - g + 7, ink, 255);
+            s.rect_fill(gx - g + 2, gy - g + 7, gx - g + 4, gy - g + 9, ink, 255);
+            s.rect_fill(gx - g, gy - g + 9, gx - g + 2, gy - g + 11, ink, 255);
+            s.rect_fill(gx, gy + g - 4, gx + g, gy + g - 2, ink, 255);
         }
         _ => {                       /* default: three menu lines */
             s.rect_fill(gx - g, gy - g, gx + g, gy - g + 1, ink, 255);

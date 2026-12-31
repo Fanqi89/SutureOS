@@ -156,7 +156,7 @@ def main():
             for ch in text:
                 key(ch if ch != ' ' else 'spc')
 
-        if not wait_for('suturekernel# ', 180):
+        if not wait_for('user@suturekernel:~$ ', 180):
             raise RuntimeError('shell prompt never appeared')
         time.sleep(0.6)
 

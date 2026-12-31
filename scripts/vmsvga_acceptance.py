@@ -236,7 +236,7 @@ def phase_vmsvga(checks):
             typ(text)
             key('ret')
 
-        wait_for(lambda: 'suturekernel# ' in log_text(LOG), 240, 'the shell prompt')
+        wait_for(lambda: 'user@suturekernel:~$ ' in log_text(LOG), 240, 'the shell prompt')
         checks.append(('boot: self-tests still 16/16',
                        'selftests: 16/16 passed' in log_text(LOG), ''))
         checks.append(('boot: no PANIC before the backend is used',
@@ -423,7 +423,7 @@ def phase_default_boot(checks):
     q = None
     try:
         q = Qmp(PORT_STD)
-        wait_for(lambda: 'suturekernel# ' in log_text(LOG_STD), 240, 'the shell prompt')
+        wait_for(lambda: 'user@suturekernel:~$ ' in log_text(LOG_STD), 240, 'the shell prompt')
         time.sleep(0.7)
         dump(q, SHOT_STD, 0.5)
         time.sleep(0.7)

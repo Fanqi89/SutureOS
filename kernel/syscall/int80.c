@@ -110,6 +110,15 @@
 #define V64_GUI_WL_COMMIT_COUNT 26u /* -> commit counter                      */
 #define V64_GUI_PUBLISH_WINDOW 27u  /* a1=struct v64_gui_winpub               */
 #define V64_GUI_PUBLISH_SWAP   28u  /* a1=presents (guishell swapstat)        */
+/* v0.77: desktop terminal (kernel/shell/guiterm.c). The command itself runs in
+ * the kernel through the normal console dispatcher; these probes only hand a
+ * line in and the captured output back out, through validated user pointers. */
+#define V64_GUI_TERM_PROMPT    29u  /* a1=buf a2=cap -> len                   */
+#define V64_GUI_TERM_EXEC      30u  /* a1=line (<=160 bytes) -> rc            */
+#define V64_GUI_TERM_OUT_COUNT 31u  /* -> captured output line count          */
+#define V64_GUI_TERM_OUT_GET   32u  /* a1=idx a2=line buf(160) -> colour      */
+#define V64_GUI_TERM_RESET     33u  /* forget the captured output             */
+#define V64_GUI_TERM_LINE_MAX  160u
 
 struct v64_gui_wlinfo {
     int32_t  w, h, stride, scale;
@@ -378,6 +387,42 @@ static uint64_t gui_probe(uint64_t cmd, uint64_t a1, uint64_t a2)
     case V64_GUI_PUBLISH_SWAP: {
         extern void slint_gui_publish_swap(uint32_t presents);
         slint_gui_publish_swap((uint32_t)a1);
+        return 0;
+    }
+    case V64_GUI_TERM_PROMPT: {
+        extern int gui_term_prompt(char *out, int cap);
+        if (a1 == 0 || a2 == 0 || !user_ptr_ok((const void *)(uintptr_t)a1, a2))
+            return (uint64_t)-14;
+        if (a2 > 255) a2 = 255;
+        return (uint64_t)(int64_t)gui_term_prompt((char *)(uintptr_t)a1, (int)a2);
+    }
+    case V64_GUI_TERM_EXEC: {
+        extern int gui_term_run(const char *line);
+        char line[V64_GUI_TERM_LINE_MAX];
+        if (a1 == 0 || !user_ptr_ok((const void *)(uintptr_t)a1,
+                                    V64_GUI_TERM_LINE_MAX))
+            return (uint64_t)-14;
+        memcpy(line, (const void *)(uintptr_t)a1, V64_GUI_TERM_LINE_MAX);
+        line[V64_GUI_TERM_LINE_MAX - 1] = '\0';
+        return (uint64_t)(int64_t)gui_term_run(line);
+    }
+    case V64_GUI_TERM_OUT_COUNT: {
+        extern int gui_term_out_count(void);
+        return (uint64_t)(int64_t)gui_term_out_count();
+    }
+    case V64_GUI_TERM_OUT_GET: {
+        extern int gui_term_out_get(int idx, char *out, int cap);
+        int color;
+        if (a2 == 0 || !user_ptr_ok((const void *)(uintptr_t)a2,
+                                    V64_GUI_TERM_LINE_MAX))
+            return (uint64_t)-14;
+        color = gui_term_out_get((int)a1, (char *)(uintptr_t)a2,
+                                 (int)V64_GUI_TERM_LINE_MAX);
+        return (uint64_t)(int64_t)color;
+    }
+    case V64_GUI_TERM_RESET: {
+        extern void gui_term_reset(void);
+        gui_term_reset();
         return 0;
     }
     default:

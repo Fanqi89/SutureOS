@@ -107,7 +107,7 @@ def main():
     try:
         q = Qmp(PORT)
         for _ in range(180):
-            if 'suturekernel# ' in log_text():
+            if 'user@suturekernel:~$ ' in log_text():
                 break
             time.sleep(1)
         # type startgui (the C loop keeps keyboard focus in the terminal)

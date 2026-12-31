@@ -95,7 +95,7 @@ def main():
             time.sleep(0.4)
 
         for _ in range(150):
-            if 'suturekernel# ' in log_text():
+            if 'user@suturekernel:~$ ' in log_text():
                 break
             time.sleep(1)
         for attempt in range(5):

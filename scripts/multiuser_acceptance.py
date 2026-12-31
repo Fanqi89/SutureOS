@@ -252,23 +252,23 @@ def main():
         is not None)
     add('passwordless su works without a prompt',
         'su: switched to carol (uid=1002)' in log and
-        'carol@suturekernel$ whoami' in log)
+        'carol@suturekernel:~$ whoami' in log)
     add('whoami reports carol after the passwordless switch',
-        re.search(r'carol@suturekernel\$ whoami\s*\ncarol\s*\n', log) is not None)
+        re.search(r'carol@suturekernel:~\$ whoami\s*\ncarol\s*\n', log) is not None)
     add('id prints the new uid/gid/groups',
         'uid=1002(carol) gid=1002(carol) groups=1002(carol)' in log)
     add('a wrong su password is refused',
         'su: Authentication failure' in log)
     add('a failed su keeps the previous identity',
-        re.search(r'carol@suturekernel\$ whoami\s*\ncarol\s*\ncarol@suturekernel\$ login alice',
+        re.search(r'carol@suturekernel:~\$ whoami\s*\ncarol\s*\ncarol@suturekernel:~\$ login alice',
                   log) is not None)
     add('login with a wrong password is refused and keeps the session',
         'Login incorrect' in log)
     add('sudo -l denies an account with no sudoers rule',
-        re.search(r'carol@suturekernel\$ sudo -l\s*\ncarol is not in the sudoers file', log)
+        re.search(r'carol@suturekernel:~\$ sudo -l\s*\ncarol is not in the sudoers file', log)
         is not None)
     add('a sudo command is denied before any password prompt',
-        re.search(r'carol@suturekernel\$ sudo whoami\s*\ncarol is not in the sudoers file',
+        re.search(r'carol@suturekernel:~\$ sudo whoami\s*\ncarol is not in the sudoers file',
                   log) is not None)
     add('a normal user cannot write /etc/passwd',
         'write: /etc/passwd: Permission denied' in log)
@@ -281,11 +281,11 @@ def main():
     add('sudo -l ALLOWS a wheel member (sudoers really is consulted)',
         'User user may run the following commands on' in log)
     add('sudo -l prompts for the wheel member password and then lists the rules',
-        re.search(r'user@suturekernel\$ sudo -l\s*\n\[sudo\] password for user:', log)
+        re.search(r'user@suturekernel:~\$ sudo -l\s*\n\[sudo\] password for user:', log)
         is not None)
     add('sudo runs the command as root, then the ticket avoids a second prompt',
-        re.search(r'user@suturekernel\$ sudo whoami\s*\nroot\s*\n', log) is not None and
-        re.search(r'user@suturekernel\$ whoami\s*\nuser\s*\n', log) is not None)
+        re.search(r'user@suturekernel:~\$ sudo whoami\s*\nroot\s*\n', log) is not None and
+        re.search(r'user@suturekernel:~\$ whoami\s*\nuser\s*\n', log) is not None)
     add('su - with the root password starts a root login shell',
         'su: login shell for root, cwd /root' in log)
     add('root may su to another user without a password',
@@ -295,9 +295,9 @@ def main():
     add('self-service passwd updates the hash with the right current password',
         'passwd: password updated successfully for alice' in log)
     add('the NEW password works for su from another account',
-        re.search(r'carol@suturekernel\$ su alice\s*\nPassword:\s*\n.*?'
+        re.search(r'carol@suturekernel:~\$ su alice\s*\nPassword:\s*\n.*?'
                   r'\[login\] session identity = alice \(uid=1001\).*?'
-                  r'alice@suturekernel\$ whoami\s*\nalice',
+                  r'alice@suturekernel:~\$ whoami\s*\nalice',
                   log, re.S) is not None)
     add('userdel removes alice', 'userdel: removed alice' in log)
     add('userdel refuses to remove root', 'userdel: refusing to remove root' in log)

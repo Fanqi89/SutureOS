@@ -332,7 +332,7 @@ def main():
             click()
 
         # ---- boot + enter the shell --------------------------------------
-        if not wait_for('suturekernel#', 240):
+        if not wait_for('user@suturekernel:~$', 240):
             print('[apps] shell prompt never appeared')
             return 1
         time.sleep(0.8)

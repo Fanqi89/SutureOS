@@ -41,6 +41,16 @@ pub const ACC_EDITOR: u32 = 0xe05a8a;
 /// v0.60: dedicated Wayland client window (the compositor surface as a window of
 /// its own instead of living inside the image viewer).
 pub const ACC_WAYLAND: u32 = 0x7a5cff;
+/// v0.77: desktop terminal (the 7th app, window slot 6).
+pub const ACC_TERM: u32 = 0x36d399;
+/// v0.77 terminal theme colours, mirrored from include/sutureos/term_theme.h:
+/// prompt bright green, input white, output blue 0x5B8CFF, errors red, system
+/// information / banner bright cyan.
+pub const TM_COL_PROMPT: u32 = 0x33ff66;
+pub const TM_COL_INPUT: u32 = 0xffffff;
+pub const TM_COL_OUTPUT: u32 = 0x5b8cff;
+pub const TM_COL_ERROR: u32 = 0xff4d4f;
+pub const TM_COL_INFO: u32 = 0x2de2ff;
 
 /// Window title strip height; mirrored from `shell.rs` (`TITLE_H`).
 const TITLE_H: i32 = 30;
@@ -88,6 +98,13 @@ extern "C" {
     /* kernel/security/login.c: who is logged in right now (never hard-coded). */
     fn login_current_user() -> *const u8;
     fn login_current_uid() -> u32;
+    /* v0.77 desktop terminal backend: kernel/shell/guiterm.c in the kernel
+     * runner, the int 0x80 GUI bridge (user/guishell/shim.c) when the shell
+     * runs in ring 3. Same signatures in both. */
+    fn gui_term_prompt(out: *mut u8, cap: i32) -> i32;
+    fn gui_term_run(line: *const u8) -> i32;
+    fn gui_term_out_count() -> i32;
+    fn gui_term_out_get(idx: i32, out: *mut u8, cap: i32) -> u32;
 }
 
 /// v0.59.x: how many wl_surface commits the kernel server has seen. The shell
@@ -844,6 +861,7 @@ pub fn draw_body(s: &mut Surface<'_>, accent: u32, wx: i32, wy: i32, w: i32, h: 
         ACC_EDITOR => editor_body(s, accent, wx, wy, w, h),
         ACC_WAYLAND => wayland_window_body(s, accent, wx, wy, w, h),
         ACC_CALC => calc_body(s, accent, wx, wy, w, h),
+        ACC_TERM => term_body(s, accent, wx, wy, w, h),
         _ => generic_body(s, accent, wx, wy, w, h),
     }
 }
@@ -980,13 +998,13 @@ fn settings_rows(t: i32) -> [(&'static str, &'static str); SETTINGS_MAX_ROWS as 
              ("", ""),
              ("", "")]
         }
-2 => [("系统版本", "SutureOS 0.76.0-alpha"),
+2 => [("系统版本", "SutureOS 0.77.0-alpha"),
               ("桌面分辨率", "1024 x 768"),
               ("运行时间", uptime_str()),
               ("桌面应用", "6 个"),
               ("", "")],
         _ => [("系统名称", "SutureOS"),
-              ("内核", "SutureKernel 0.76.0-alpha"),
+              ("内核", "SutureKernel 0.77.0-alpha"),
               ("桌面外壳", "suture-gui"),
               ("许可证", "GPL-3.0"),
               ("", "")],
@@ -2791,4 +2809,299 @@ pub fn draw_live(s: &mut Surface<'_>, accent: u32, wx: i32, wy: i32, w: i32, h: 
     let on = (now_ms / 500) & 1 == 0;
     let dot = if on { 0x7cf0c8 } else { 0x2f6b5d };
     s.rect_fill(x1 - 12, wy + TITLE_H + 12, x1 - 4, wy + TITLE_H + 20, dot, 0xf0);
+}
+
+// ============================================================ v0.77 terminal
+//
+// 桌面终端（窗口槽 6）：一个真正的命令终端。命令在核心里执行（guiterm.c 或
+// ring-3 的 int 0x80 GUI 桥），这里只负责界面：
+//   - 自己画亮绿色的提示符（user@suture:~$ / root@suture:~#）与白色的用户输入；
+//   - 把捕获到的输出按主题色渲染：命令输出 0x5B8CFF 蓝、报错红、系统信息亮青；
+//   - 维护静态回滚缓冲（不分配内存，最多 TM_HIST 行，满则丢最旧）。
+//
+// 颜色语义与纯终端完全一致（include/sutureos/term_theme.h）。
+
+const TM_PITCH: i32 = 18;
+const TM_LINE_CAP: usize = 140;
+const TM_HIST: usize = 120;
+const TM_IN_CAP: usize = 120;
+
+static mut TM_LINES: [[u8; TM_LINE_CAP]; TM_HIST] = [[0u8; TM_LINE_CAP]; TM_HIST];
+static mut TM_LLEN: [u8; TM_HIST] = [0u8; TM_HIST];
+static mut TM_LCOL: [u32; TM_HIST] = [0u32; TM_HIST];
+/// leading bytes of a line that belong to the echoed prompt (drawn green)
+static mut TM_LPRO: [u8; TM_HIST] = [0u8; TM_HIST];
+static mut TM_N: usize = 0;
+/// input line: 160 bytes so the GUI bridge can always copy the fixed ABI size
+static mut TM_IN: [u8; 160] = [0u8; 160];
+static mut TM_IN_LEN: usize = 0;
+static mut TM_PROMPT: [u8; 128] = [0u8; 128];
+static mut TM_READY: bool = false;
+
+unsafe fn tm_strlen(buf: *const u8, cap: usize) -> usize {
+    let mut n = 0usize;
+    while n < cap && *buf.add(n) != 0 {
+        n += 1;
+    }
+    n
+}
+
+/// Refresh the prompt text from the kernel (it changes with cd / su / user).
+unsafe fn tm_refresh_prompt() {
+    let mut n = gui_term_prompt(TM_PROMPT.as_mut_ptr(), TM_PROMPT.len() as i32);
+    if n < 0 {
+        n = 0;
+    }
+    if n as usize >= TM_PROMPT.len() {
+        n = (TM_PROMPT.len() - 1) as i32;
+        TM_PROMPT[n as usize] = 0;
+    }
+    TM_PROMPT[n as usize] = 0;
+}
+
+unsafe fn tm_push(text: &[u8], color: u32, prompt_len: usize) {
+    if TM_N >= TM_HIST {
+        let mut i = 0usize;
+        while i + 1 < TM_HIST {
+            let mut k = 0usize;
+            while k < TM_LINE_CAP {
+                TM_LINES[i][k] = TM_LINES[i + 1][k];
+                k += 1;
+            }
+            TM_LLEN[i] = TM_LLEN[i + 1];
+            TM_LCOL[i] = TM_LCOL[i + 1];
+            TM_LPRO[i] = TM_LPRO[i + 1];
+            i += 1;
+        }
+        TM_N = TM_HIST - 1;
+    }
+    let n = if text.len() > TM_LINE_CAP - 1 { TM_LINE_CAP - 1 } else { text.len() };
+    let mut k = 0usize;
+    while k < TM_LINE_CAP {
+        TM_LINES[TM_N][k] = 0;
+        k += 1;
+    }
+    let mut k = 0usize;
+    while k < n {
+        TM_LINES[TM_N][k] = text[k];
+        k += 1;
+    }
+    TM_LLEN[TM_N] = n as u8;
+    TM_LCOL[TM_N] = color;
+    TM_LPRO[TM_N] = if prompt_len > n { n as u8 } else { prompt_len as u8 };
+    TM_N += 1;
+}
+
+unsafe fn tm_init() {
+    if TM_READY {
+        return;
+    }
+    TM_READY = true;
+    TM_N = 0;
+    TM_IN_LEN = 0;
+    tm_refresh_prompt();
+    tm_push("SutureOS 桌面终端".as_bytes(), TM_COL_INFO, 0);
+    tm_push("输入 help 查看可用命令".as_bytes(), TM_COL_INFO, 0);
+}
+
+pub fn term_ready() -> bool {
+    unsafe { TM_READY }
+}
+
+unsafe fn tm_clear_history() {
+    TM_N = 0;
+}
+
+unsafe fn tm_is_clear(line: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+        i += 1;
+    }
+    let cmd = b"clear";
+    let mut k = 0usize;
+    while k < cmd.len() {
+        if i + k >= line.len() || line[i + k] != cmd[k] {
+            return false;
+        }
+        k += 1;
+    }
+    let mut j = i + cmd.len();
+    while j < line.len() {
+        if line[j] != b' ' && line[j] != b'\t' && line[j] != b'\r' {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+unsafe fn tm_submit() {
+    tm_refresh_prompt();
+    let plen = tm_strlen(TM_PROMPT.as_ptr(), TM_PROMPT.len());
+    /* Echo the prompt + what was typed as a history line (prompt green, the
+     * typed command white). */
+    if TM_IN_LEN > 0 {
+        let mut line = [0u8; 160];
+        let mut n = 0usize;
+        let mut k = 0usize;
+        while k < plen && n < 150 {
+            line[n] = TM_PROMPT[k];
+            n += 1;
+            k += 1;
+        }
+        let mut k = 0usize;
+        while k < TM_IN_LEN && n < 150 {
+            line[n] = TM_IN[k];
+            n += 1;
+            k += 1;
+        }
+        tm_push(&line[..n], TM_COL_INPUT, plen);
+    } else {
+        tm_push(&TM_PROMPT[..plen], TM_COL_INPUT, plen);
+    }
+
+    let cmd_len = TM_IN_LEN;
+    let mut cmd = [0u8; 160];
+    let mut k = 0usize;
+    while k < cmd_len && k < 159 {
+        cmd[k] = TM_IN[k];
+        k += 1;
+    }
+    cmd[k] = 0;
+    TM_IN_LEN = 0;
+    TM_IN[0] = 0;
+    if cmd_len == 0 {
+        return;
+    }
+    if tm_is_clear(&cmd[..cmd_len]) {
+        tm_clear_history();
+        console_printf(b"[gui-shell] term clear\n\0".as_ptr());
+        /* also drop the echoed prompt line so the window is really empty */
+        return;
+    }
+    let rc = gui_term_run(cmd.as_ptr());
+    let cnt = gui_term_out_count();
+    let mut i = 0i32;
+    let mut buf = [0u8; 160];
+    while i < cnt {
+        let col = gui_term_out_get(i, buf.as_mut_ptr(), buf.len() as i32);
+        let n = tm_strlen(buf.as_ptr(), buf.len());
+        tm_push(&buf[..n], if col != 0 { col } else { TM_COL_OUTPUT }, 0);
+        i += 1;
+    }
+    console_printf(b"[gui-shell] term exec rc=%d lines=%d\n\0".as_ptr(),
+                   rc as i64, cnt as i64);
+}
+
+/// One key event from the shell: printable ASCII, Backspace (0x08), Enter
+/// (0x0a/0x0d), Ctrl+C (0x03) and Ctrl+L (0x0c). Returns true when the
+/// terminal consumed the key (the shell then invalidates the window layer).
+pub fn term_key(key: i32, ch: i32) -> bool {
+    let _ = key;
+    unsafe {
+        tm_init();
+        if ch == 0x08 {
+            if TM_IN_LEN > 0 {
+                TM_IN_LEN -= 1;
+                TM_IN[TM_IN_LEN] = 0;
+            }
+            return true;
+        }
+        if ch == 0x0a || ch == 0x0d {
+            tm_submit();
+            return true;
+        }
+        if ch == 0x03 {
+            if TM_IN_LEN > 0 {
+                TM_IN_LEN = 0;
+                TM_IN[0] = 0;
+            }
+            tm_push(b"^C", TM_COL_OUTPUT, 0);
+            return true;
+        }
+        if ch == 0x0c {
+            TM_N = 0;
+            TM_IN_LEN = 0;
+            TM_IN[0] = 0;
+            return true;
+        }
+        if ch >= 0x20 && ch < 0x7f && TM_IN_LEN < TM_IN_CAP {
+            TM_IN[TM_IN_LEN] = ch as u8;
+            TM_IN_LEN += 1;
+            TM_IN[TM_IN_LEN] = 0;
+            return true;
+        }
+        false
+    }
+}
+
+/// Test hook: number of scrollback lines currently held.
+pub fn term_line_count() -> i32 {
+    unsafe { TM_N as i32 }
+}
+
+unsafe fn tm_draw_line(s: &mut Surface<'_>, x: i32, y: i32, i: usize) {
+    let n = TM_LLEN[i] as usize;
+    let plen = TM_LPRO[i] as usize;
+    if n == 0 {
+        return;
+    }
+    if plen > 0 && plen <= n {
+        let p = core::str::from_utf8(&TM_LINES[i][..plen]).unwrap_or("");
+        let mut pen = s.text(x, y, p, TM_COL_PROMPT, 0xff, 1);
+        if n > plen {
+            let rest = core::str::from_utf8(&TM_LINES[i][plen..n]).unwrap_or("");
+            pen = s.text(pen, y, rest, TM_COL_INPUT, 0xff, 1);
+        }
+        let _ = pen;
+    } else {
+        let t = core::str::from_utf8(&TM_LINES[i][..n]).unwrap_or("");
+        let _ = s.text(x, y, t, TM_LCOL[i], 0xff, 1);
+    }
+}
+
+/// The terminal window body: a dark screen area inside the window, the last
+/// N scrollback lines, and the live prompt line (green prompt, white input,
+/// block cursor) at the bottom.
+fn term_body(s: &mut Surface<'_>, accent: u32, wx: i32, wy: i32, w: i32, h: i32) {
+    unsafe {
+        tm_init();
+        let x0 = wx + PAD;
+        let x1 = wx + w - PAD;
+        let y0 = wy + TITLE_H + 10;
+        let y1 = wy + h - PAD;
+        if x1 - x0 < 80 || y1 - y0 < TM_PITCH + 4 {
+            return;
+        }
+        /* the terminal screen: near-black, slightly translucent over the glass */
+        s.rect_fill(x0, y0, x1, y1, 0x0a0f17, 0xf4);
+        s.rect_fill(x0, y0, x1, y0 + 1, accent, 0x80);
+        s.rect_fill(x0, y1 - 1, x1, y1, accent, 0x30);
+
+        tm_refresh_prompt();
+        let rows = ((y1 - y0 - 12) / TM_PITCH).max(1) as usize;
+        let body_rows = rows - 1;
+        let total = TM_N;
+        let start = if total > body_rows { total - body_rows } else { 0 };
+        let mut y = y0 + 6;
+        let mut i = start;
+        while i < total {
+            tm_draw_line(s, x0 + 10, y, i);
+            y += TM_PITCH;
+            i += 1;
+        }
+        /* live prompt line on the last row */
+        let py = y0 + 6 + body_rows as i32 * TM_PITCH;
+        let plen = tm_strlen(TM_PROMPT.as_ptr(), TM_PROMPT.len());
+        let prompt = core::str::from_utf8(&TM_PROMPT[..plen]).unwrap_or("");
+        let mut pen = s.text(x0 + 10, py, prompt, TM_COL_PROMPT, 0xff, 1);
+        let mut k = 0usize;
+        while k < TM_IN_LEN && pen < x1 - 18 {
+            pen += s.char_ascii(pen, py, TM_IN[k] as char, TM_COL_INPUT, 0xff, 1);
+            k += 1;
+        }
+        if pen < x1 - 10 {
+            s.rect_fill(pen, py, pen + 8, py + 16, TM_COL_INPUT, 0xe0);
+        }
+    }
 }

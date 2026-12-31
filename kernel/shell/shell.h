@@ -11,7 +11,7 @@
 #define SHELL_MAX_CMD_LEN     256
 #define SHELL_MAX_ARGS        16
 #define SHELL_HISTORY_SIZE    16
-#define SHELL_PROMPT_MAX      64
+#define SHELL_PROMPT_MAX      128
 
 /* Terminal colors (VGA text mode compatible) */
 #define TERM_COLOR_BLACK      0x000000
@@ -168,7 +168,17 @@ int shell_cmd_wlshow(int argc, char **argv);
 /* Terminal output helpers */
 void shell_putc(char c);
 void shell_puts(const char *s);
-void shell_refresh_prompt(void);  /* root: sutureos# ... non-root: user@sutureos$ */
+/* v0.77: the prompt is user@host:cwd$ (or # for root). host is "suturekernel"
+ * for the kernel console; the desktop terminal passes "suture". The directory
+ * is shown as ~ while it is the identity's home directory. */
+void shell_format_prompt(char *out, size_t cap, const char *host);
+void shell_refresh_prompt(void);
+/* v0.77: cwd / home helpers shared by the console, `cd`, `su`/`login` and the
+ * desktop terminal. */
+const char *shell_home_dir(void);
+int shell_installed_boot(void);
+void shell_set_cwd(const char *path);
+void shell_enter_home(void);
 /* The kernel console (kernel/core/kconsole.c) owns the prompt line now: the
  * distribution shell only keeps g_shell.prompt in sync for `su`/`login`. */
 void shell_set_kernel_prompt(int on);

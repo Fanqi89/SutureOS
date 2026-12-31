@@ -16,8 +16,8 @@ SutureOS 是一个实验性的 **x86_64 单内核操作系统**，通过移植�
 
 | | |
 |---|---|
-| 最新发布 | **v0.57.0-alpha**（十二域移植收尾） |
-| 上一版本 | **v0.56.0-alpha**（Wayland 前置能力从 ring 3 跑通） |
+| 最新发布 | **v0.77.0-alpha**（终端配色与提示符 + 桌面终端应用） |
+| 上一版本 | **v0.76.0-alpha**（内核自带终端、登录门、只装终端） |
 | 架构 | x86_64，Limine 引导协议（BIOS） |
 | 语言构成 | C + x86_64 汇编，含一个 Rust `no_std` 组件 |
 | 许可证 | **GPL-3.0**（上游组件分别使用 MIT / Apache-2.0 / BSD-2 / BSD-3 / MPL-2.0 / Unlicense / GPL-3.0 / OFL-1.1） |
@@ -39,7 +39,7 @@ SutureOS 是一个实验性的 **x86_64 单内核操作系统**，通过移植�
 
 ## 项目状态
 
-**已发布：** `v0.57.0-alpha` —— 十二域移植收尾。
+**已发布：** `v0.77.0-alpha` —— 终端配色与提示符 + 桌面终端应用。
 
 **本次发布的主要新增：**
 
@@ -80,6 +80,28 @@ Wayland 侧还补上了**窗口摆放语义**（指针事件按窗口矩形换�
 仍未做：真正的 vsync 源（本机没有扫描线中断，60 Hz 是墙上时钟栅格）、更细的 damage 合并、
 窗口内键盘焦点、Wayland scaling 的真实合成，以及把 Wayland surface 摆放成真正的窗口表面。
 
+**本轮（v0.77.0-alpha）：终端有了配色，桌面有了终端。** 纯终端与桌面终端共用
+`include/sutureos/term_theme.h` 里的一套颜色：**提示符亮绿** `0x33FF66`、**用户输入白**、
+**命令输出蓝** `0x5B8CFF`、**报错红** `0xFF4D4F`、**系统信息亮青** `0x2DE2FF`。
+`term_set_fg()` 把 SGR `38;2` truecolor 直接写进 flanterm，串口日志与日志环仍是纯文本。
+提示符统一为 `用户名@主机名:当前目录$`（root 为 `#`，home 显示 `~`），由唯一生成点
+`shell_format_prompt()` 给出：ISO 安装镜像 `user@suturekernel:~$ `、已安装系统
+`fanqi@suturekernel:~$ ` / `root@suturekernel:~# `、桌面终端 `user@suture:~$ `（主机名
+`suture`）。`cd` 即时刷新，`su`/`login` 切到新身份的 home，CJK 覆盖层记住每条字形的颜色，
+滚动重绘不会把中文变回白色；shell 输出按行分类着色（零失败摘要与 `PASS` 行豁免，
+`cat`/`hexdump`/`grep` 的数据本体不参与分类）。
+
+**桌面原本没有终端应用**，本版补上：窗口槽 6（`WINS` 7、560×400、accent `0x36d399`、
+默认关闭，所以默认桌面截图逐像素不变）、开始菜单第 7 行、`>_` 应用图标、独立键盘归属
+（`key owners=5 mask=124`）。命令经 `suturekernel_exec_line()` 在系统 shell 的同一个会话里
+执行，控制台捕获钩子按「行 + 颜色」回传（单命令最多 48 行 × 140 字节，窗口 120 行回滚，
+串口留审计行 `[gui-term] exec <cmd> rc=N lines=M`）。命令走白名单（文件工具、系统信息、
+少量自检），其余红字拒绝并提示改用系统控制台 —— 执行发生在 int 0x80 GUI 桥里、关中断。
+新增门禁 `scripts/terminal_theme_acceptance.py` **27/27**（对真实截图数像素，纯终端与桌面
+终端各一套）；`gui_menu_scroll_acceptance.py`（17/17）、`gui_keyowners_acceptance.py`
+（15/15）、`gui_wheel_acceptance.py`（9/9）跟上 8 行注册表；外观基线已重生（动态矩形外
+0 像素）。配色、提示符格式与白名单写在 `docs/gui-visual-spec.md`。
+
 ---
 
 ## 功能特性
@@ -113,10 +135,12 @@ Wayland 侧还补上了**窗口摆放语义**（指针事件按窗口矩形换�
 - PS/2 键盘与鼠标
 
 **图形、音频与 GUI**
-- 线性帧缓冲终端（flanterm），支持 GB2312 中文字形
+- 线性帧缓冲终端（flanterm）、GB2312 中文点阵与终端配色（绿提示符 / 白输入 / 蓝输出 /
+  红报错 / 亮青系统信息）
+- 身份提示符 `用户名@主机名:当前目录$` 与桌面终端窗口（跑内核 shell 的文件工具）
 - virtio-gpu 2D 与 VMware SVGA II 2D 后端
 - AC'97、Intel HDA、SB16 音频输出与音量控制
-- 原创 GUI：任务栏、开始菜单、窗口管理、六个应用
+- 原创 GUI：任务栏、开始菜单、窗口管理、六个应用（另有 Rust 桌面的终端窗口）
 - Rust `no_std` 渲染器原型（`guislint`、`guishell`）：圆角、亚克力模糊、过渡动画、实时时钟
 
 ---

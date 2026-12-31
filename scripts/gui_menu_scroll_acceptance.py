@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""SutureOS v0.64 acceptance: the start menu scrolls past six rows.
+"""SutureOS v0.77 acceptance: the start menu scrolls past six rows.
 
-The registry grew to 7 entries (6 windows + "退出到终端") while the panel keeps the
-324 px height every existing gate has calibrated coordinates against, so the
-seventh row has to be *scrolled to*:
+The registry grew to 8 entries (7 windows - the calculator plus the new terminal -
+and "退出到终端") while the panel keeps the 324 px height every existing gate has
+calibrated coordinates against, so the last two rows have to be *scrolled to*:
 
-  * the panel top edge stays at MENU_Y=398 and the 7th row is not drawn
-  * Down x6 walks the selection to row 6 and scrolls the list  ("menu sel 6",
-    "menu scroll 1 1"); the 7th row (grey accent) is then painted in the last
-    visible slot and the first slot now shows row 1 (teal)
+  * the panel top edge stays at MENU_Y=398 and neither the terminal row nor the
+    exit row is drawn before scrolling
+  * Down x6 walks the selection to row 6 (the terminal) and scrolls one notch
+    ("menu sel 6", "menu scroll 1 2"); the terminal accent is then painted in the
+    last visible slot and the first slot shows row 1 (teal)
+  * one more Down reaches row 7 (exit) and scrolls to 2 ("menu sel 7",
+    "menu scroll 2 2"); the grey exit row fills the last slot
   * Home / End jump to the first / last row and keep it in view
   * the scrollbar strip is clickable: upper half scrolls up, lower half down
-  * Enter on the 7th row leaves the desktop ("menu: exit to terminal" ->
+  * Enter on the last row leaves the desktop ("menu: exit to terminal" ->
     "exit to terminal (start menu)") and the terminal prompt comes back
   * no kernel PANIC
 
@@ -32,12 +35,13 @@ QMP_PORT = int(os.environ.get('SCROLL_QMP_PORT', '45895'))
 SERIAL = 'build/serial_menu_scroll.log'
 SHOT_TOP = 'build/acc_menu_scroll_top.ppm'
 SHOT_SCROLLED = 'build/acc_menu_scroll_down.ppm'
+SHOT_SCROLLED2 = 'build/acc_menu_scroll_down2.ppm'
 DISK = 'build/fat32_ata.img'
 
 TASKBAR_Y = 730
 MENU_X, MENU_W = 12, 300
 MENU_HEAD_H, MENU_ROW_H, MENU_FOOT_H = 46, 44, 14
-N_ITEMS = 7
+N_ITEMS = 8
 N_VISIBLE = 6
 MENU_H = MENU_HEAD_H + N_VISIBLE * MENU_ROW_H + MENU_FOOT_H        # 324
 MENU_Y = TASKBAR_Y - MENU_H - 8                                    # 398
@@ -46,7 +50,9 @@ START_BTN = (25, 745)
 SCROLL_STRIP_X = 303
 ACC_BLUE = (0x4f, 0x8d, 0xff)      # row 0 系统设置
 ACC_TEAL = (0x22, 0xc1, 0xa8)      # row 1 任务管理器
-ACC_GREY = (0x8b, 0x94, 0xa6)      # row 6 退出到终端
+ACC_TERM = (0x36, 0xd3, 0x99)      # row 6 终端（v0.77 新增）
+ACC_AMBER = (0xf5, 0xa5, 0x24)     # row 2 图片查看器
+ACC_GREY = (0x8b, 0x94, 0xa6)      # row 7 退出到终端
 
 
 class Qmp:
@@ -155,7 +161,7 @@ def accent_pixels(px, x0, y0, x1, y1, want, tol=64):
 
 
 def boot():
-    for p in (SERIAL, SHOT_TOP, SHOT_SCROLLED):
+    for p in (SERIAL, SHOT_TOP, SHOT_SCROLLED, SHOT_SCROLLED2):
         if os.path.exists(os.path.join(ROOT, p)):
             os.remove(os.path.join(ROOT, p))
     log = open(os.path.join(ROOT, 'build/qemu_menu_scroll.log'), 'wb')
@@ -199,10 +205,14 @@ def main():
         time.sleep(16)
         click(q, pos, *START_BTN)                 # open the menu
         shot(q, SHOT_TOP)
-        # walk to the 7th row: selection has to pull the list along
+        # walk to the 7th row (terminal): selection pulls the list along
         press_keys(q, ['down'] * 6)
         time.sleep(1.0)
         shot(q, SHOT_SCROLLED)
+        # one more Down reaches the exit row and scrolls the second notch
+        press_keys(q, ['down'])
+        time.sleep(1.0)
+        shot(q, SHOT_SCROLLED2)
         # Home / End
         press_keys(q, ['home'])
         time.sleep(0.8)
@@ -230,37 +240,50 @@ def main():
     inside = mean_brightness(pxt, MENU_X + 40, MENU_Y + 70, MENU_X + 240, MENU_Y + 130)
     check('the panel is 6 rows tall (top edge at %d)' % MENU_Y,
           abs(above - inside) > 8.0, 'above %.1f vs inside %.1f' % (above, inside))
-    grey_top = accent_pixels(pxt, MENU_X + 16, MENU_ITEMS_Y + 6 * MENU_ROW_H,
-                             MENU_X + 60, MENU_Y + MENU_H - 2, ACC_GREY)
-    check('the 7th row is not painted before scrolling', grey_top < 40,
+    term_top = accent_pixels(pxt, *row_band(5), ACC_TERM)
+    check('the terminal row is not painted before scrolling', term_top < 40,
+          'term px %d' % term_top)
+    grey_top = accent_pixels(pxt, *row_band(5), ACC_GREY)
+    check('the exit row is not painted before scrolling', grey_top < 40,
           'grey px %d' % grey_top)
     blue_top = accent_pixels(pxt, *row_band(0), ACC_BLUE)
     check('row 0 (blue) starts in the first slot', blue_top > 60, 'blue px %d' % blue_top)
 
     down = load(SHOT_SCROLLED)
     pxd = down.load()
-    grey = accent_pixels(pxd, *row_band(5), ACC_GREY)
-    check('after 6x Down the 7th row fills the last slot', grey > 60,
-          'grey px %d' % grey)
+    term = accent_pixels(pxd, *row_band(5), ACC_TERM)
+    check('after 6x Down the terminal row fills the last slot', term > 60,
+          'term px %d' % term)
     teal = accent_pixels(pxd, *row_band(0), ACC_TEAL)
     blue_now = accent_pixels(pxd, *row_band(0), ACC_BLUE)
     check('...and the list really scrolled (slot 0 is row 1, not row 0)',
           teal > 60 and blue_now < teal, 'teal %d blue %d' % (teal, blue_now))
 
-    check('Down x6 selected the 7th row', 'menu sel 6' in text)
-    check('the list scrolled once the selection left the panel',
-          text.count('menu scroll 1 1') >= 3,
-          'menu scroll 1 1 x%d' % text.count('menu scroll 1 1'))
+    down2 = load(SHOT_SCROLLED2)
+    pxd2 = down2.load()
+    grey = accent_pixels(pxd2, *row_band(5), ACC_GREY)
+    check('one more Down paints the exit row in the last slot', grey > 60,
+          'grey px %d' % grey)
+    amber = accent_pixels(pxd2, *row_band(0), ACC_AMBER)
+    check('...and slot 0 now shows row 2 (amber)', amber > 60,
+          'amber px %d' % amber)
+
+    check('Down x6 selected the terminal row', 'menu sel 6' in text)
+    check('one more Down selected the exit row', 'menu sel 7' in text)
+    check('the list scrolled one notch, then a second one',
+          text.count('menu scroll 1 2') >= 2 and text.count('menu scroll 2 2') >= 2,
+          'scroll 1 x%d / scroll 2 x%d'
+          % (text.count('menu scroll 1 2'), text.count('menu scroll 2 2')))
     check('Home jumps to the first row and scrolls back',
-          'menu sel 0' in text and text.count('menu scroll 0 1') >= 2,
-          'menu scroll 0 1 x%d' % text.count('menu scroll 0 1'))
-    check('End jumps to the last row', text.count('menu sel 6') >= 2)
+          'menu sel 0' in text and text.count('menu scroll 0 2') >= 1,
+          'menu scroll 0 2 x%d' % text.count('menu scroll 0 2'))
+    check('End jumps to the last row', text.count('menu sel 7') >= 2)
     check('the exit row asks the runner to leave the desktop',
           'menu: exit to terminal' in text)
     check('the C runner honoured it (one frame later)',
           'exit to terminal (start menu)' in text)
     check('the terminal prompt is back after the desktop exits',
-          text.count('suturekernel#') >= 2, 'suturekernel# x%d' % text.count('suturekernel#'))
+          text.count('user@suturekernel:~$') >= 2, 'user@suturekernel:~$ x%d' % text.count('user@suturekernel:~$'))
     check('no kernel PANIC', 'PANIC' not in text)
 
     ok = sum(1 for _, c, _ in checks if c)

@@ -5,12 +5,13 @@
 Proves, with real QEMU keyboard input, that the shell now routes keys through the
 KEY_OWNERS table instead of an if-chain plus a duplicated skip list:
 
-  * boot log: "[gui-shell] key owners=4 mask=60"   (slots 2,3,4,5)
+  * boot log: "[gui-shell] key owners=5 mask=124"  (slots 2,3,4,5,6)
   * a plain window (task manager, slot 1) still owns a one-line input band:
         "input win=1 text=abc" and "input commit 1 3"
   * the editor (slot 3) consumes characters itself      -> "editor key"
   * the picture viewer (slot 2) consumes Left/Right     -> "image shift"
   * the calculator (slot 5) consumes digits             -> "calc key"
+  * the terminal (slot 6, the 7th row) consumes keys    -> "term key"
   * the Wayland view (slot 4) hosts no band and no handler: typing there
     produces no "input win=4" line at all
   * no window that owns the keyboard ever gets the input band
@@ -35,7 +36,7 @@ DISK = 'build/fat32_ata.img'
 TASKBAR_Y = 730
 MENU_X, MENU_W = 12, 300
 MENU_HEAD_H, MENU_ROW_H, MENU_FOOT_H = 46, 44, 14
-N_ITEMS = 7
+N_ITEMS = 8
 N_VISIBLE = 6
 MENU_H = MENU_HEAD_H + N_VISIBLE * MENU_ROW_H + MENU_FOOT_H        # 324
 MENU_Y = TASKBAR_Y - MENU_H - 8                                    # 398
@@ -174,6 +175,13 @@ def main():
         click(q, pos, MENU_X + 100, row_y(4))          # Wayland 客户端
         press_keys(q, ['x'])
         time.sleep(1.2)
+        # 6. terminal (slot 6): the 7th registry row, reached by scrolling once
+        click(q, pos, *START_BTN)
+        press_keys(q, ['down'] * 6)
+        time.sleep(0.8)
+        click(q, pos, MENU_X + 100, MENU_ITEMS_Y + 5 * MENU_ROW_H + 19)
+        press_keys(q, ['x'])
+        time.sleep(1.2)
         q.cmd('quit')
     finally:
         try:
@@ -185,9 +193,9 @@ def main():
     text = open(os.path.join(ROOT, SERIAL), 'rb').read().decode('utf-8', 'replace')
 
     check('the shell started the Rust desktop', '[gui-shell]' in text)
-    check('the registry is the table the shell walks (4 owners, mask 60)',
-          '[gui-shell] key owners=4 mask=60' in text,
-          'key owners=4 mask=60')
+    check('the registry is the table the shell walks (5 owners, mask 124)',
+          '[gui-shell] key owners=5 mask=124' in text,
+          'key owners=5 mask=124')
     check('a plain window still gets the one-line input band',
           'input win=1 text=abc' in text, 'input win=1 text=abc')
     check('...and commits it on Enter', 'input commit 1 3' in text,
@@ -201,6 +209,8 @@ def main():
     check('the calculator never gets the input band', 'input win=5' not in text)
     check('the Wayland view launches', 'menu launch 4' in text)
     check('the Wayland view hosts no input band either', 'input win=4' not in text)
+    check('the terminal consumes keys itself', 'term key' in text)
+    check('the terminal never gets the input band', 'input win=6' not in text)
     check('no kernel PANIC', 'PANIC' not in text)
 
     ok = sum(1 for _, c, _ in checks if c)

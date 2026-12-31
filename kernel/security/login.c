@@ -4,6 +4,7 @@
 #include "login.h"
 
 #include <stitch/console.h>
+#include <sutureos/term_theme.h>
 #include <stitch/string.h>
 #include "creds.h"
 #include "userdb.h"
@@ -30,6 +31,16 @@ const char *login_current_user(void)
 uint32_t login_current_uid(void)
 {
     return cred_uid();
+}
+
+const char *login_session_user(void)
+{
+    return (g_session_user[0] != '\0') ? g_session_user : login_current_user();
+}
+
+uint32_t login_session_uid(void)
+{
+    return (g_session_user[0] != '\0') ? g_session_uid : login_current_uid();
 }
 
 int login_requires_password(const char *user)
@@ -87,6 +98,12 @@ int login_switch(const char *user)
     sudo_kill_ticket();
     snprintf(g_session_user, sizeof(g_session_user), "%s", user);
     g_session_uid = u->uid;
+    /* v0.77: a new identity starts in its own home directory (the prompt
+     * shows it as ~), so `su`/`login`/the login gate all begin at home. */
+    {
+        extern void shell_enter_home(void);
+        shell_enter_home();
+    }
     shell_refresh_prompt();
     console_printf("[login] session identity = %s (uid=%u)\n", user,
                    (uint64_t)u->uid);
@@ -110,6 +127,9 @@ int login_read_line(const char *prompt, char *out, size_t outlen, int hidden)
     if (out == NULL || outlen == 0) return -1;
     out[0] = '\0';
     if (prompt != NULL) shell_puts(prompt);
+    /* v0.77: everything typed at an interactive prompt echoes in the input
+     * colour (white), whatever colour the prompt text itself used. */
+    console_set_fg(TERM_THEME_INPUT);
 
     for (;;) {
         const int c = console_getc();

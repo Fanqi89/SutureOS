@@ -178,7 +178,9 @@ def wait_ready(qmp, serial, timeout=180, login=None):
         serial.wait_for(r"Password: ", timeout=20, name="password prompt")
         qmp.type(pw)
         qmp.key("ret")
-    serial.wait_for(r"suturekernel# ", timeout=timeout, name="shell prompt")
+    # v0.77: root ends the prompt with "#", ordinary accounts with "$".
+    serial.wait_for(r"(?:root|user)@suturekernel:~[$#] ", timeout=timeout,
+                    name="shell prompt")
     return qmp
 
 
@@ -528,7 +530,7 @@ def phase3_boot_from_disk(image, serial_log, checker):
         serial.wait_for(r"Password: ", timeout=20, name="root password prompt")
         qmp.type(ROOT_PW)
         qmp.key("ret")
-        serial.wait_for(r"suturekernel# ", timeout=60,
+        serial.wait_for(r"root@suturekernel:~\# ", timeout=60,
                         name="shell prompt after logging in on the installed disk")
         checker.check(True, "root logged in with the installer password and reached the shell")
 
@@ -552,19 +554,19 @@ def phase3_boot_from_disk(image, serial_log, checker):
         # password for su (the same rule as Linux and the multiuser gate). The
         # installed /etc/shadow hash is proven by the "login" check further down.
         run("su " + USER_NAME)
-        serial.wait_for(rf"{USER_NAME}@suturekernel\$ ", timeout=30,
+        serial.wait_for(rf"{USER_NAME}@suturekernel:~\$ ", timeout=30,
                         name="prompt switched to the installed user")
         checker.check(True, f"su {USER_NAME} switched to the installed account")
 
         # The installed password hash is proven through `login`, which always
         # asks for the password (unlike `su` from a root session).
         run("exit")
-        serial.wait_for(r"suturekernel# ", timeout=30, name="back to root")
+        serial.wait_for(r"root@suturekernel:~\# ", timeout=30, name="back to root")
         run("login " + USER_NAME)
         serial.wait_for(r"[Pp]assword", timeout=20, name="login password prompt")
         qmp.type(USER_PW)
         qmp.key("ret")
-        serial.wait_for(rf"{USER_NAME}@suturekernel\$ ", timeout=30,
+        serial.wait_for(rf"{USER_NAME}@suturekernel:~\$ ", timeout=30,
                         name="login accepted the installed password")
         checker.check(True,
                       f"login {USER_NAME} accepted the password set during installation")

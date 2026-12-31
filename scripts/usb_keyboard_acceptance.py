@@ -251,7 +251,7 @@ def phase_a(chk):
     qmp = None
     try:
         qmp = Qmp(port)
-        serial.wait_for(r"suturekernel# ", timeout=180, name="shell prompt")
+        serial.wait_for(r"user@suturekernel:~\$ ", timeout=180, name="shell prompt")
 
         # --- shell typing through the USB keyboard
         qmp.type("usbinfo")
@@ -351,7 +351,7 @@ def phase_b(chk):
     qmp = None
     try:
         qmp = Qmp(port)
-        serial.wait_for(r"suturekernel# ", timeout=200, name="shell prompt (USB-only)")
+        serial.wait_for(r"user@suturekernel:~\$ ", timeout=200, name="shell prompt (USB-only)")
         # The PS/2 controller does not exist, so QEMU's only keyboard handler is
         # the usb-kbd: if these characters arrive, they came through xHCI.
         qmp.type("usbinfo")
@@ -398,7 +398,7 @@ def phase_c(chk):
     qmp = None
     try:
         qmp = Qmp(port)
-        serial.wait_for(r"suturekernel# ", timeout=180, name="shell prompt (no USB)")
+        serial.wait_for(r"user@suturekernel:~\$ ", timeout=180, name="shell prompt (no USB)")
         qmp.type("usbinfo")
         qmp.key("ret")
         serial.wait_for(r"usbinfo: 0 HID device\(s\) on the EHCI controller",
@@ -446,7 +446,7 @@ def phase_probe(chk):
     qmp = None
     try:
         qmp = Qmp(port)
-        serial.wait_for(r"suturekernel# ", timeout=180, name="shell prompt (probe)")
+        serial.wait_for(r"user@suturekernel:~\$ ", timeout=180, name="shell prompt (probe)")
         events = [{"type": "key",
                    "data": {"down": True,
                             "key": {"type": "qcode", "data": "f1"}}}]

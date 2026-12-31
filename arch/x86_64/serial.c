@@ -38,8 +38,41 @@ void console_init(void)
  * that kernel log output (which still goes to COM1) cannot paint over the
  * desktop; the terminal is suspended rather than the logging being disabled. */
 static int g_screen_enabled = 1;
-void console_screen_enable(int on) { g_screen_enabled = on ? 1 : 0; }
+
+/* v0.77 terminal theme: foreground colour of console output on the screen.
+ * 0 means "terminal default" (white). The serial log and the log ring never
+ * see colour escapes: only the framebuffer terminal is told the colour. */
+static uint32_t g_console_fg = 0;
+
+/* Giving the screen back to the terminal (GUI exit) re-applies the colour the
+ * console last used, so the prompt/input colours survive a desktop session. */
+void console_screen_enable(int on)
+{
+    extern int term_available(void);
+    extern void term_set_fg(uint32_t rgb);
+    g_screen_enabled = on ? 1 : 0;
+    if (g_screen_enabled && term_available())
+        term_set_fg(g_console_fg);
+}
 int  console_screen_enabled(void) { return g_screen_enabled; }
+
+/* Optional sink for the desktop terminal (kernel/shell/guiterm.c): when set,
+ * every character that goes through console_putc() is also delivered with
+ * its current colour. NULL in the standalone SutureKernel core profile. */
+void (*g_console_capture)(char c, uint32_t fg) = 0;
+
+void console_set_fg(uint32_t rgb)
+{
+    extern int term_available(void);
+    extern void term_set_fg(uint32_t rgb);
+    g_console_fg = rgb & 0xFFFFFFu;
+    /* While the GUI owns the framebuffer the flanterm context must not be fed
+     * anything (it would paint over the desktop); only remember the value. */
+    if (g_screen_enabled && term_available())
+        term_set_fg(g_console_fg);
+}
+
+uint32_t console_get_fg(void) { return g_console_fg; }
 
 /* SutureOS console sink.
  *
@@ -65,6 +98,11 @@ void console_putc(char c)
     while (!(inb(REG_LSR) & LSR_THRE))
         ;
     outb(REG_DATA, (uint8_t)c);
+
+    /* desktop terminal sink (before the screen switch: the GUI runs with the
+     * framebuffer terminal disabled but still wants to capture command output) */
+    if (g_console_capture != NULL)
+        g_console_capture(c, g_console_fg);
 
     /* screen second (skipped entirely while the GUI owns the framebuffer) */
     if (!g_screen_enabled)

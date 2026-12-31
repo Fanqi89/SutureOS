@@ -165,7 +165,7 @@ def main():
         ok_prompt = False
         deadline = time.time() + 90
         while time.time() < deadline:
-            if 'suturekernel# ' in logtext():
+            if 'user@suturekernel:~$ ' in logtext():
                 ok_prompt = True
                 break
             time.sleep(0.4)

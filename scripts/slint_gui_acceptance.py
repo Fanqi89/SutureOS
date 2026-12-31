@@ -271,7 +271,7 @@ def main():
         # 1) wait for the shell prompt (the kernel is ~7 MB now, give it time)
         deadline = time.time() + 120
         while time.time() < deadline:
-            if 'suturekernel#' in log_text():
+            if 'user@suturekernel:~$' in log_text():
                 break
             time.sleep(0.5)
         else:

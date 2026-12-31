@@ -181,7 +181,7 @@ def main():
             print('  [%s] %s%s' % ('ok' if cond else 'FAIL', name,
                                    ('  (%s)' % detail) if detail else ''))
 
-        if not wait_for('suturekernel#', 150):
+        if not wait_for('user@suturekernel:~$', 150):
             print('[slint-ui] shell prompt never appeared')
             return 1
         time.sleep(0.5)

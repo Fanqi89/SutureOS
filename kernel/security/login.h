@@ -58,6 +58,12 @@ int login_requires_password(const char *user);
 /* Current session identity ("-" when the uid has no account). */
 const char *login_current_user(void);
 uint32_t    login_current_uid(void);
+/* v0.77: identity adopted through login_switch() during this session (falls
+ * back to the per-task credential when nobody has logged in yet). The prompt
+ * builder uses these so it shows the same name from any context (kernel
+ * console task, ring-3 desktop syscall, ...). */
+const char *login_session_user(void);
+uint32_t    login_session_uid(void);
 
 /* Human readable message for a LOGIN_ERR_* code. */
 const char *login_error_text(int rc);

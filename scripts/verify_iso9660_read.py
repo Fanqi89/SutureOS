@@ -228,7 +228,7 @@ def main() -> int:
                                   ("/mnt/cd/SUB/NESTED.TXT", "SUB/NESTED.TXT"),
                                   ("/mnt/cd/SUB/DEEP/THIRD.TXT", "SUB/DEEP/THIRD.TXT")):
         want = (fix / host_file).read_bytes()
-        pat = re.compile(r"suturekernel# cat " + re.escape(guest_path.lower()) + r"\r?\n(.*?)\((\d+) bytes\)",
+        pat = re.compile(r"user@suturekernel:~\$ cat " + re.escape(guest_path.lower()) + r"\r?\n(.*?)\((\d+) bytes\)",
                          re.S)
         mm = pat.search(log)
         if not c.check(mm is not None, f"guest `cat {guest_path}` present"):
@@ -241,14 +241,14 @@ def main() -> int:
                 f"guest byte count for {guest_path} = {len(want)}", mm.group(2))
 
     # ls must show the fixture names and the SUB directory marker.
-    mm = re.search(r"suturekernel# ls /mnt/cd\r?\n(.*?)suturekernel#", log, re.S)
+    mm = re.search(r"user@suturekernel:~\$ ls /mnt/cd\r?\n(.*?)user@suturekernel:~\$", log, re.S)
     if c.check(mm is not None, "guest `ls /mnt/cd` present"):
         listing = mm.group(1)
         for want_name in ("README.TXT", "SUB", "BIG.TXT", "DIRMANY"):
             c.check(want_name in listing, f"ls /mnt/cd lists {want_name}")
 
     # multi-level listing
-    mm = re.search(r"suturekernel# ls /mnt/cd/sub/deep\r?\n(.*?)suturekernel#", log, re.S)
+    mm = re.search(r"user@suturekernel:~\$ ls /mnt/cd/sub/deep\r?\n(.*?)user@suturekernel:~\$", log, re.S)
     if c.check(mm is not None, "guest `ls /mnt/cd/sub/deep` present (3rd level)"):
         c.check("THIRD.TXT" in mm.group(1), "3rd-level listing shows THIRD.TXT")
 

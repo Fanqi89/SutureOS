@@ -23,7 +23,7 @@
  * Bump SUTUREKERNEL_VERSION_* when kernel ABI/behaviour changes independently
  * of a distribution release.  The string keeps the same SemVer shape. */
 #define SUTUREKERNEL_VERSION_MAJOR 0
-#define SUTUREKERNEL_VERSION_MINOR 76
+#define SUTUREKERNEL_VERSION_MINOR 77
 #define SUTUREKERNEL_VERSION_PATCH 0
 #define SUTUREKERNEL_VERSION_PRE   "alpha"
 
@@ -32,7 +32,7 @@
     SUTUREOS_VERSION_STRINGIFY(SUTUREKERNEL_VERSION_MINOR) "." \
     SUTUREOS_VERSION_STRINGIFY(SUTUREKERNEL_VERSION_PATCH) "-" SUTUREKERNEL_VERSION_PRE
 
-/* "SutureKernel 0.76.0-alpha" */
+/* "SutureKernel 0.77.0-alpha" */
 #define SUTUREKERNEL_BANNER SUTUREKERNEL_NAME " " SUTUREKERNEL_VERSION
 
 #endif /* SUTUREOS_KERNEL_NAME_H */

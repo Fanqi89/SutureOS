@@ -201,7 +201,7 @@ def _run_boot_once(serial_rel, with_nic, commands, boot_timeout):
         raise RuntimeError('timed out waiting for %s (/%s/)' % (what, pat))
 
     try:
-        wait_line(r'suturekernel# ', boot_timeout, 'shell prompt')
+        wait_line(r'user@suturekernel:~\$ ', boot_timeout, 'shell prompt')
         q = Qmp(port)
         for cmd, pat in commands:
             print('[dhcpdns] > ' + cmd, flush=True)
@@ -248,7 +248,7 @@ def main():
 
     # Boot log must not gain DHCP/DNS lines: the client and the resolver are on
     # demand only, so the frozen boot presentation keeps exactly its old lines.
-    boot_part = log_a.split('suturekernel# ', 1)[0]
+    boot_part = log_a.split('user@suturekernel:~$ ', 1)[0]
     check('boot log gains no [dhcp]/[dns] lines (on-demand only)',
           '[dhcp]' not in boot_part and '[dns]' not in boot_part)
 

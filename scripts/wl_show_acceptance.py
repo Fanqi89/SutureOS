@@ -112,7 +112,7 @@ def main():
             time.sleep(0.2)
             q.hmp('sendkey ret')
 
-        if not wait_for('suturekernel#', 180):
+        if not wait_for('user@suturekernel:~$', 180):
             print('[wlshow] shell prompt never appeared')
             return 1
         time.sleep(0.5)

@@ -29,6 +29,7 @@
 #include "net.h"      /* tcp_header_t / TCP_FLAG_* / htons for the TCP commands */
 #include "dhcp.h"     /* dhcp / nslookup: on-demand lease + resolver */
 #include "dns.h"
+#include <sutureos/term_theme.h>
 
 /* Declare console_getc for keyboard input */
 extern int console_getc(void);
@@ -232,7 +233,78 @@ void shell_putc(char c) {
     console_putc(c);
 }
 
+/* ---------------- v0.77 terminal theme classification ----------------
+ * Every message printed through shell_puts()/shell_printf() is either command
+ * output (blue, TERM_THEME_OUTPUT) or an error message (red, TERM_THEME_ERROR).
+ * A message is one call (in practice one formatted line), so the decision is
+ * made per call on the text itself:
+ *   - a message with no newline is an interactive prompt / partial write and
+ *     keeps whatever colour the caller set (e.g. login_read_line sets white);
+ *   - a summary that reports zero failures ("sync: 3 ok, 0 failed",
+ *     "0 failure(s)", "fail=0") or a PASS line is output, not an error;
+ *   - everything else containing one of the error markers below is red.
+ * Commands that dump user data (cat, hexdump, grep) do not go through this
+ * classifier: cat uses shell_putc only, and hexdump/grep raise
+ * g_shell_no_classify while they print the data itself. */
+static int g_shell_no_classify;
+
+static const char *shell_find_sub(const char *hay, const char *needle);
+
+static int shell_text_has(const char *s, const char *needle)
+{
+    return shell_find_sub(s, needle) != NULL;
+}
+
+static int shell_text_is_error(const char *s)
+{
+    static const char *const words[] = {
+        "FAIL", "fail", "Failure", "failure", "Failed", "failed",
+        "error", "Error", "ERROR",
+        "cannot", "could not", "unable",
+        "not found", "no such", "does not exist", "already exists",
+        "denied", "Denied",
+        "invalid", "Invalid",
+        "Usage:", "usage:",
+        "unknown", "Unknown",
+        "incorrect", "Incorrect",
+        "refus",
+        "timeout", "TIMEOUT", "timed out",
+        "abort", "Abort",
+        "not a directory", "is a directory",
+        "too long", "too many", "too few",
+        "bad ", "Bad ",
+        "no response", "no lease", "nothing written", "no answer", "no A record",
+        "not in the sudoers", "no filesystem", "no PS/2", "no AC'97",
+        "no Intel HDA", "no Sound Blaster", "no NIC",
+        "unsupported", "not supported",
+        "WARNING", "Warning",
+        "do not match", "must be", "is not a ", "wrong", "Wrong",
+        "out of memory", "no space",
+        NULL
+    };
+    int i;
+    if (s == NULL) return 0;
+    if (shell_text_has(s, " 0 failed") || shell_text_has(s, " 0 failure") ||
+        shell_text_has(s, " 0 FAIL") || shell_text_has(s, "fail=0") ||
+        shell_text_has(s, "FAIL=0"))
+        return 0;
+    if (shell_text_has(s, "PASS") && !shell_text_has(s, "FAIL") &&
+        !shell_text_has(s, "fail"))
+        return 0;
+    for (i = 0; words[i] != NULL; i++)
+        if (shell_text_has(s, words[i])) return 1;
+    return 0;
+}
+
 void shell_puts(const char *s) {
+    int has_nl = 0;
+    const char *q;
+    if (s == NULL) return;
+    for (q = s; *q; q++) if (*q == '\n') { has_nl = 1; break; }
+    if (has_nl && !g_shell_no_classify) {
+        console_set_fg(shell_text_is_error(s) ? TERM_THEME_ERROR
+                                              : TERM_THEME_OUTPUT);
+    }
     while (*s) shell_putc(*s++);
 }
 
@@ -308,13 +380,80 @@ static int g_kernel_prompt = 1;
 
 void shell_set_kernel_prompt(int on) { g_kernel_prompt = on ? 1 : 0; }
 
-void shell_refresh_prompt(void) {
-    if (cred_euid() == 0) {
-        strcpy(g_shell.prompt, "suturekernel# ");
+/* ==================== v0.77 prompt / home / cwd ==================== */
+
+/* 1 when this boot came from an installed system volume (the login gate ran). */
+int shell_installed_boot(void)
+{
+    extern int sutureboot_installed(void);
+    return sutureboot_installed();
+}
+
+/* Home directory of the identity the prompt speaks for. A live ISO has no
+ * login, so the prompt speaks for the default "user" account (the one the
+ * seeded /etc/passwd carries). */
+const char *shell_home_dir(void)
+{
+    const char *name = shell_installed_boot() ? login_session_user() : "user";
+    const userdb_user_t *u;
+    if (name == NULL || name[0] == '\0' || name[0] == '-') name = "user";
+    u = userdb_by_name(name);
+    if (u != NULL && u->home[0]) return u->home;
+    return shell_installed_boot() ? "/" : "/home/user";
+}
+
+/* Prompt: user@host:cwd$ (or # for root).
+ *   host = "suturekernel" for the kernel console, "suture" for the desktop
+ *          terminal.
+ *   user = the logged-in account on an installed system, "user" on a live ISO.
+ *   cwd  = ~ while the shell sits in the identity's home directory, otherwise
+ *          the absolute current directory. */
+void shell_format_prompt(char *out, size_t cap, const char *host)
+{
+    const char *name;
+    const char *home;
+    const char *cwd;
+    int root;
+    if (out == NULL || cap == 0) return;
+    out[0] = '\0';
+    if (host == NULL) host = "suturekernel";
+    if (shell_installed_boot()) {
+        name = login_session_user();
+        root = (login_session_uid() == 0);
     } else {
-        snprintf(g_shell.prompt, sizeof(g_shell.prompt), "%s@suturekernel$ ",
-                 cred_username());
+        name = "user";
+        root = 0;
     }
+    if (name == NULL || name[0] == '\0' || name[0] == '-') name = "user";
+    home = shell_home_dir();
+    cwd = (home != NULL && strcmp(g_cwd, home) == 0) ? "~" : g_cwd;
+    (void)snprintf(out, cap, "%s@%s:%s%c ", name, host, cwd, root ? '#' : '$');
+}
+
+void shell_refresh_prompt(void)
+{
+    shell_format_prompt(g_shell.prompt, sizeof(g_shell.prompt), "suturekernel");
+}
+
+/* Change the shell's working directory (also tells the VFS) and refresh the
+ * prompt so the change is visible immediately. */
+void shell_set_cwd(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return;
+    strncpy(g_cwd, path, sizeof(g_cwd) - 1);
+    g_cwd[sizeof(g_cwd) - 1] = '\0';
+    vfs_set_cwd(g_cwd);
+    shell_refresh_prompt();
+}
+
+/* Start (or restart) in the identity's home directory, creating it when the
+ * VFS does not have it yet (a live ISO's ramfs starts empty). */
+void shell_enter_home(void)
+{
+    const char *home = shell_home_dir();
+    if (home == NULL || home[0] == '\0') return;
+    (void)vfs_mkdir_p(home);
+    shell_set_cwd(home);
 }
 
 /* v0.53.0: kernel self-test for the AF_UNIX socketpair + poll capability
@@ -763,6 +902,7 @@ int suturekernel_gui(void)
 {
     extern int slint_gui_linked(void);
     shell_init();
+    shell_enter_home();               /* v0.77: prompt/shell start at home */
     shell_set_kernel_prompt(0);
     g_boot_complete = true;
     if (shell_installed_without_gui()) {
@@ -929,6 +1069,12 @@ int shell_cmd_guishell(int argc, char **argv) {
 
 /* Resolve a user path against the shell cwd into an absolute path. */
 static void shell_abspath(const char *in, char *out, size_t cap) {
+    /* v0.77: ~ and ~/... mean the identity's home directory. */
+    if (in != NULL && in[0] == '~' && (in[1] == '\0' || in[1] == '/')) {
+        const char *home = shell_home_dir();
+        snprintf(out, cap, "%s%s", home, in + 1);
+        return;
+    }
     if (!in || !in[0] || strcmp(in, ".") == 0) {
         strncpy(out, g_cwd, cap - 1);
         out[cap - 1] = '\0';
@@ -1015,7 +1161,8 @@ int shell_cmd_ls(int argc, char **argv) {
 
 int shell_cmd_cd(int argc, char **argv) {
     char path[256];
-    shell_abspath(argc >= 2 ? argv[1] : "/", path, sizeof(path));
+    /* v0.77: `cd` with no argument goes home (like a POSIX shell), ~ also works. */
+    shell_abspath(argc >= 2 ? argv[1] : shell_home_dir(), path, sizeof(path));
 
     vfs_stat_t st;
     int r = vfs_stat(path, &st);
@@ -1036,8 +1183,7 @@ int shell_cmd_cd(int argc, char **argv) {
 
 int shell_cmd_pwd(int argc, char **argv) {
     (void)argc; (void)argv;
-    shell_puts(g_cwd);
-    shell_putc('\n');
+    shell_printf("%s\n", g_cwd);
     return 0;
 }
 
@@ -1066,6 +1212,7 @@ int shell_cmd_cat(int argc, char **argv) {
         return -1;
     }
 
+    console_set_fg(TERM_THEME_OUTPUT);
     char buf[256];
     int n;
     uint64_t total = 0;
@@ -1224,6 +1371,8 @@ int shell_cmd_hexdump(int argc, char **argv) {
         return -1;
     }
 
+    g_shell_no_classify++;
+    console_set_fg(TERM_THEME_OUTPUT);
     static const char hexd[] = "0123456789abcdef";
     uint8_t row[16];
     uint32_t done = 0;
@@ -1259,6 +1408,7 @@ int shell_cmd_hexdump(int argc, char **argv) {
         shell_putc('\n');
         done += (uint32_t)got;
     }
+    g_shell_no_classify--;
     vfs_close(fd);
     shell_printf("(%lu bytes at offset %lu)\n", (unsigned long)done, (unsigned long)off);
     return 0;
@@ -1418,6 +1568,8 @@ int shell_cmd_grep(int argc, char **argv) {
     int fd = shell_open_text(argv[2], path, sizeof(path), NULL);
     if (fd < 0) return -1;
 
+    g_shell_no_classify++;
+    console_set_fg(TERM_THEME_OUTPUT);
     char line[512];
     uint32_t len = 0;
     uint32_t lineno = 0, hits = 0;
@@ -1457,6 +1609,7 @@ int shell_cmd_grep(int argc, char **argv) {
             hits++;
         }
     }
+    g_shell_no_classify--;
     vfs_close(fd);
     shell_printf("grep: %lu match(es) in %s\n", (unsigned long)hits, path);
     return hits > 0 ? 0 : 1;

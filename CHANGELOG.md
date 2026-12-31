@@ -8,6 +8,14 @@ in the repository.
 
 ## [Unreleased]
 
+## [v0.77.0-alpha] — 2027-01-01
+
+发布正文见 `docs/release-notes-v0.77.0-alpha.md`。**终端配色与提示符**：纯终端与桌面终端共用一套配色 —— 提示符亮绿 `0x33FF66`、用户输入白、命令输出蓝 `0x5B8CFF`、报错红 `0xFF4D4F`、上方系统信息亮青 `0x2DE2FF`（`include/sutureos/term_theme.h`，flanterm 走 SGR `38;2` truecolor，串口日志仍是纯文本）。提示符统一为 `用户名@主机名:当前目录$`（root 为 `#`，home 显示 `~`），由 `shell_format_prompt()` 唯一生成：ISO 安装镜像 `user@suturekernel:~$ `，已安装系统 `fanqi@suturekernel:~$ ` / `root@suturekernel:~# `，桌面终端主机名 `suture`（`user@suture:~$ `）。`cd` 即时刷新提示符，`su`/`login` 切到新身份的 home；shell 输出按行分类着色（零失败摘要与 `PASS` 行豁免，`cat`/`hexdump`/`grep` 的数据不参与分类）；CJK 覆盖层记住每条字形的颜色，滚动重绘不回退成白色。
+
+**桌面终端应用（原本没有）**：`kernel/shell/guiterm.c` + int 0x80 新号 29..33 + `rust/suture-gui` 新增窗口槽 6「终端」（560×400 @ 232,132，accent `0x36d399`，默认关闭）。开始菜单第 7 行「终端」打开、图标 `>_` 字形、`KEY_OWNERS` 第 5 项（`key owners=5 mask=124`）。命令经 `suturekernel_exec_line()` 在系统 shell 同一会话里执行，控制台捕获钩子按「行 + 颜色」回传（单命令最多 48 行 × 140 B），窗口 120 行回滚；走白名单（文件工具 + 系统信息类），其余红字拒绝并提示改用系统控制台，串口审计 `[gui-term] exec <cmd> rc=N lines=M`。开始菜单注册表 7→8 行（6 窗口 + 终端 + 退出到终端），可视 6 行 324 px 不变。
+
+验收：新增 `scripts/terminal_theme_acceptance.py` **27/27 PASS**（纯终端与桌面终端逐色数像素）；`gui_menu_scroll_acceptance.py` 17/17、`gui_keyowners_acceptance.py` 15/15、`gui_wheel_acceptance.py` 9/9 跟上第 7 行；GUI 外观基线 `docs/baseline/base_gui.png` 已重生（动态矩形外 0 像素）；约 50 个既有脚本的提示符等待串更新为新格式与 `\$` 转义。
+
 ## [v0.76.0-alpha] — 2026-12-31
 
 发布正文见 `docs/release-notes-v0.76.0-alpha.md`。**内核自带终端 + 独立内核版本号**：完整版与核心版默认都进入 SutureKernel 内核终端（`suturekernel_console`），终端上只显示 SutureKernel 的名称/版本，不显示 SutureOS 的系统信息、版本号或“输入 startgui 进入桌面”的提示。内建命令 `help`/`version`/`uptime`/`freemem`/`clear`/`echo`/`reboot`/`shutdown`；完整版把其余命令交给发行版 shell，核心版对 `startgui` 等发行版命令明确报不可用。`startgui` 不再写死：镜像链接了 GUI 就成功，没有就报错；`boot/limine.conf` 与安装器模板新增 `/SutureOS (direct GUI)`（`cmdline: gui`）跳过终端直接进桌面。独立内核版本号在 `include/sutureos/kernel_name.h`；PMM 管理上限 128 MiB → 1 GiB、内核堆 8 MiB → 32 MiB；修复无 USB 驱动时终端反复打印枚举放弃日志（保持放弃状态直到拔插）。新增核心验收 `kcore_acceptance.py`（26 项）与反向测试 `kcore_reverse_test.py`（15 项）。**启动后另开一个界面**：启动日志跑完后 `term_clear_full()` 清屏，再显示 SutureKernel banner 与提示符；**已安装系统需要登录**：从硬盘（`/SUTUREOS/INSTALLED`）启动时内核控制台先出 `SutureKernel login:` 与 `Password:`，凭安装向导设置的用户名与密码登录后才给 shell；**ISO 安装镜像免登录**直接进 shell；**USB 按键不再刷屏**：`[usb-hid] key ...` 调试日志默认不编译（仅 `USB_HID_KEY_LOGS` 调试构建才打印）。

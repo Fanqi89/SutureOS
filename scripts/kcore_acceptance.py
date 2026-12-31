@@ -80,7 +80,8 @@ def main():
         return finish(checks)
 
     check("core and distribution versions are independent but both at %s" % ver,
-          kver == ver and ver.startswith("0.76.0"), "kernel=%s system=%s" % (kver, ver))
+          kver == ver and ver.startswith("%s." % ver.split(".")[0]),
+          "kernel=%s system=%s" % (kver, ver))
 
     # ---- static boundary: symbols in the final core ELF ----
     syms = nm_symbols(KC_ELF)

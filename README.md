@@ -19,8 +19,8 @@ original to SutureOS and are kept frozen.
 
 | | |
 |---|---|
-| Latest release | **v0.57.0-alpha** (twelve-domain porting completion) |
-| Previous release | **v0.56.0-alpha** (Wayland prerequisites from ring 3) |
+| Latest release | **v0.77.0-alpha** (terminal colour theme, identity prompt, desktop terminal) |
+| Previous release | **v0.76.0-alpha** (built-in kernel console, login gate, terminal-only install) |
 | Architecture | x86_64, Limine boot protocol (BIOS) |
 | Language mix | C + x86_64 assembly, with a Rust `no_std` component |
 | License | **GPL-3.0** (upstream components under MIT / Apache-2.0 / BSD-2 / BSD-3 / MPL-2.0 / Unlicense / GPL-3.0 / OFL-1.1) |
@@ -46,7 +46,7 @@ original to SutureOS and are kept frozen.
 
 ## Status
 
-**Released:** `v0.57.0-alpha` — twelve-domain porting completion.
+**Released:** `v0.77.0-alpha` — terminal colour theme, identity prompt and the desktop terminal.
 
 **Highlights of this release:**
 
@@ -101,6 +101,35 @@ still 0 pixels. Still missing: a real vsync source (there is no scan-line interr
 60 Hz is a wall-clock grid), finer damage merging, per-window keyboard focus, and real Wayland scaling
 composition.
 
+**This round (v0.77.0-alpha): the terminal got a colour theme and the desktop got a terminal.**
+One palette in `include/sutureos/term_theme.h` is shared by the pure console and the desktop
+terminal: a **bright-green prompt** (`0x33FF66`), **white user input**, **blue command output**
+(`0x5B8CFF`), **red errors** (`0xFF4D4F`) and **bright-cyan system information** (`0x2DE2FF`).
+`term_set_fg()` feeds flanterm an SGR `38;2` truecolor sequence straight into the terminal
+context, so the serial log and the log ring stay plain text. The prompt became
+`user@host:cwd$` (`#` for root, `~` in the identity's home directory) from a single builder,
+`shell_format_prompt()`: `user@suturekernel:~$ ` on the live ISO, `fanqi@suturekernel:~$ ` /
+`root@suturekernel:~# ` on an installed system, `user@suture:~$ ` in the desktop terminal
+(host name `suture`). `cd` refreshes it, `su`/`login` move the session to the new identity's
+home, and the CJK overlay now remembers the colour of every glyph so a repaint after scrolling
+does not turn Chinese text white again. Shell output is classified per line (blue output, red
+errors, with `0 failed` / `PASS` summaries exempt and `cat` / `hexdump` / `grep` data
+unclassified).
+
+The **desktop had no terminal application**; it now has one: window slot 6 (`WINS` 7, 560x400,
+accent `0x36d399`, closed by default so the default desktop screenshot is unchanged), the 7th
+start-menu row, a `>_` app icon and its own key ownership (`key owners=5 mask=124`). Commands run
+in the kernel through `suturekernel_exec_line()` - the same shell session the black-screen console
+uses - and a console capture hook returns each line with the colour the classifier chose
+(48 lines x 140 bytes per command, 120 lines of scrollback in the window, serial audit line
+`[gui-term] exec <cmd> rc=N lines=M`). The command set is a whitelist (file tools, system
+information, a few self-tests); everything else is refused in red and points at the system
+console, because the call runs with interrupts off inside the int 0x80 GUI bridge. New gate
+`scripts/terminal_theme_acceptance.py` **27/27** counts coloured pixels in real screenshots for
+both terminals; `gui_menu_scroll_acceptance.py` (17/17), `gui_keyowners_acceptance.py` (15/15)
+and `gui_wheel_acceptance.py` (9/9) follow the new 8-row registry, and the appearance baseline
+was regenerated (0 pixels outside live rectangles).
+
 ---
 
 ## Features
@@ -134,7 +163,9 @@ composition.
 - PS/2 keyboard and mouse
 
 **Graphics, audio, GUI**
-- Linear framebuffer console (flanterm) with GB2312 CJK glyphs
+- Linear framebuffer console (flanterm) with GB2312 CJK glyphs and a colour theme
+  (green prompt / white input / blue output / red errors / cyan system information)
+- Identity prompt `user@host:cwd$` and a desktop terminal window running the kernel shell
 - virtio-gpu 2D and VMware SVGA II 2D backends
 - AC'97, Intel HDA and SB16 audio output with volume control
 - Original GUI: taskbar, start menu, window management, six applications
@@ -301,6 +332,12 @@ The boot sequence is fixed: scrolling English kernel log → SutureOS banner →
 - `startgui-classic` opens the original C desktop with six applications (Task Manager,
   Calculator, About SutureOS, Image Viewer, Text Editor, Switch User); its appearance baseline
   is frozen separately in `docs/baseline/base_gui_classic.png`.
+- The Rust shell also carries a **terminal window** (7th start-menu row, slot 6): bright-green
+  prompt, white input, blue output, red errors, 120 lines of scrollback. It runs the kernel
+  shell's file tools and system-information commands in the same session, prints
+  `[gui-term] exec <cmd> rc=N lines=M` on the serial console for every command, and refuses
+  blocking / interactive commands (network, audio, power, install, accounts) with a pointer to
+  the system console. `docs/gui-visual-spec.md` has the palette, prompt format and whitelist.
 - `guislint` renders a single frame of the Rust UI prototype; `guishell` runs the same shell
   directly. `wlshow` presents the last committed Wayland surface, and the image-viewer window
   paints that same surface directly (run `wlclient` first). **`F2`** opens the dedicated Wayland
