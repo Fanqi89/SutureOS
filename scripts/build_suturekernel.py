@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
 """Build the standalone SutureKernel core image and static archive.
 
-This profile intentionally links NO graphical desktop, NO in-kernel shell,
-NO in-kernel applications, NO Wayland server and NO Rust GUI objects:
+This profile links NO graphical desktop, NO SutureOS distribution shell, NO
+in-kernel applications, NO Wayland server and NO Rust GUI objects.  It DOES
+link SutureKernel's own kernel terminal (kernel/term: flanterm framebuffer
+terminal + CJK font + log ring) and its built-in kernel console
+(kernel/core/kconsole.c), so the standalone kernel boots to a real terminal
+and can take keyboard input on its own, like a Linux kernel console.
 
     build/kcore/libsuturekernel.a     reusable kernel objects (core + boot)
-    build/suturekernel.elf            archive + an independent init task
+    build/suturekernel.elf            archive + built-in kernel console init task
     build/suturekernel.iso            bootable Limine image for QEMU/real tests
 
-The independent init task is examples/suturekernel-hello/main.c, compiled
-separately and linked against the archive.  That is the same seam an adopter
-uses: replace that object (and optionally add your own distribution files)
-without editing or recompiling the kernel sources.
+The default init task of the standalone image is SutureKernel's own kernel
+console (kernel/core/kconsole.c): it owns the framebuffer terminal, takes
+keyboard input and answers built-in kernel commands.  There is NO desktop and
+NO distribution shell; distribution-only commands such as `startgui` report
+"not available" instead of pretending to run.
+
+examples/suturekernel-hello remains as an OPTIONAL adopter example: an adopter
+can compile its own suturekernel_main() object and link it against the archive
+(replacing the built-in init task) without editing the kernel sources.
 
 Full SutureOS builds are still produced by scripts/build.py; this script uses a
 separate build/kcore directory and never overwrites build/kernel.elf or the
@@ -63,7 +72,11 @@ def check_tools():
 
 
 def core_sources():
-    """Kernel core only: no kernel/gui, kernel/shell, kernel/term, kernel/install."""
+    """Kernel core: no kernel/gui, kernel/shell, kernel/install.
+
+    kernel/term IS part of the core (the built-in terminal), except for
+    boot_banner.c which belongs to the SutureOS distribution presentation.
+    """
     srcs = []
     srcs += sorted((ROOT / "boot").glob("*.S"))
     for pat in ("*.c", "*.S"):
@@ -75,8 +88,18 @@ def core_sources():
             srcs += sorted((ROOT / "kernel" / d).glob(pat))
     for f in ("pipe.c", "fifo.c", "memfd.c", "scm_fd.c", "unix_socket.c"):
         srcs.append(ROOT / "kernel" / "ipc" / f)
+    # SutureKernel's own terminal: flanterm adapter + CJK + log ring, plus the
+    # vendored flanterm renderer it wraps.  boot_banner.c is the SutureOS
+    # distribution's boot banner -> not part of the core.
+    for f in ("term.c", "cjk16.c", "log_ring.c"):
+        srcs.append(ROOT / "kernel" / "term" / f)
+    ft = ROOT / "kernel" / "term" / "flanterm"
+    srcs += sorted(ft.glob("*.c"))
+    for pat in ("*.c", "*.S"):
+        srcs += sorted((ft / "flanterm_backends").glob(pat))
     # The AP trampoline is assembled by NASM separately (like scripts/build.py).
-    return [s for s in srcs if s.is_file() and "ap_trampoline" not in str(s)]
+    return [s for s in srcs if s.is_file() and "ap_trampoline" not in str(s)
+            and s.name != "boot_banner.c"]
 
 
 def main():
@@ -135,6 +158,24 @@ def main():
          "--rename-section", ".data=.rodata,alloc,load,readonly,data,contents",
          "init.bin", str(init_obj)], cwd=init_dir)
     objs.append(init_obj)
+
+    # CJK bitmap font blob for the built-in terminal (same generator/format as
+    # the full build: build/font_cjk.bin -> _binary_font_cjk_bin_start/end).
+    font_bin = BUILD / "font_cjk.bin"
+    font_gen = ROOT / "scripts" / "mkfont_cjk.py"
+    if (not font_bin.exists()) or (font_bin.stat().st_mtime < font_gen.stat().st_mtime):
+        run([sys.executable, font_gen])
+    font_dir = KC / "font"
+    font_dir.mkdir(exist_ok=True)
+    shutil.copy2(font_bin, font_dir / "font_cjk.bin")
+    font_obj = OBJ / "font_cjk.bin.o"
+    run([OBJCOPY, "-I", "binary", "-O", "elf64-x86-64", "-B", "i386:x86-64",
+         "--rename-section", ".data=.rodata,alloc,load,readonly,data,contents",
+         "--redefine-sym", "_binary_font_cjk_bin_start=font_cjk_bin_start",
+         "--redefine-sym", "_binary_font_cjk_bin_end=font_cjk_bin_end",
+         "--redefine-sym", "_binary_font_cjk_bin_size=font_cjk_bin_size",
+         "font_cjk.bin", str(font_obj)], cwd=font_dir)
+    objs.append(font_obj)
 
     # AP trampoline (needed by smp_init on the default 2-vCPU QEMU machine).
     tp_bin = KC / "ap_trampoline.bin"

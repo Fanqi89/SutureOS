@@ -137,7 +137,7 @@ def main():
             for ch in text:
                 key('spc' if ch == ' ' else ch)
 
-        if not wait_for(lambda t: 'sutureos# ' in t, 300):
+        if not wait_for(lambda t: 'suturekernel# ' in t, 300):
             print('[sched] shell prompt never appeared')
             return 1
         time.sleep(0.8)

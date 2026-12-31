@@ -980,13 +980,13 @@ fn settings_rows(t: i32) -> [(&'static str, &'static str); SETTINGS_MAX_ROWS as 
              ("", ""),
              ("", "")]
         }
-2 => [("系统版本", "SutureOS 0.75.0-alpha"),
+2 => [("系统版本", "SutureOS 0.76.0-alpha"),
               ("桌面分辨率", "1024 x 768"),
               ("运行时间", uptime_str()),
               ("桌面应用", "6 个"),
               ("", "")],
         _ => [("系统名称", "SutureOS"),
-              ("内核", "C + Rust (no_std)"),
+              ("内核", "SutureKernel 0.76.0-alpha"),
               ("桌面外壳", "suture-gui"),
               ("许可证", "GPL-3.0"),
               ("", "")],

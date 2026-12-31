@@ -368,6 +368,13 @@ static int hid_ingest_keyboard(int index, const uint8_t *rep, uint32_t len,
             ev.ascii = (ascii >= 32 && ascii < 127) ? ascii : 0;
             hid_emit(&ev);
 
+            /* The keyboard path is silent by design: the decoded key is already
+             * injected into the normal PS/2 scancode stream, so an extra
+             * "[usb-hid] key ..." line would print on top of whatever the
+             * terminal/shell is drawing for every single keystroke.  Only the
+             * first few keys are logged, and only when USB_HID_KEY_LOGS is
+             * defined (kernel debugging builds). */
+#ifdef USB_HID_KEY_LOGS
             if (g_key_logs < HID_LOG_LIMIT) {
                 g_key_logs++;
                 console_printf("[usb-hid] key down=0x%02x ascii=%c mods=0x%02x\n",
@@ -375,6 +382,10 @@ static int hid_ingest_keyboard(int index, const uint8_t *rep, uint32_t len,
                                (uint64_t)(uint8_t)hid_printable(ev.ascii),
                                (uint64_t)mods);
             }
+#else
+            (void)g_key_logs;
+            (void)hid_printable;
+#endif
         }
         injected += hid_inject_usage(k, 1);
     }
@@ -978,7 +989,10 @@ int usb_hid_scan(void)
                     g_port_retry[port]++;
                     g_port_ccs[port] = 0u;
                 } else {
-                    g_port_retry[port] = 0;
+                    /* Keep the "gave up" state: g_port_ccs stays 1 so this
+                     * port is not re-enumerated every scan (that printed the
+                     * same "giving up" line forever).  Only an unplug
+                     * (CCS=0, the branch below clears g_port_ccs) re-arms it. */
                     console_printf("[usb-hid] hotplug: port %u enumeration "
                                    "failed (giving up)\n", (uint64_t)port);
                 }

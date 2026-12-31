@@ -187,7 +187,7 @@ def main():
             q.hmp('mouse_button 0')
             time.sleep(0.35)
 
-        if not wait_for('sutureos#', 180):
+        if not wait_for('suturekernel#', 180):
             print('[desktop] shell prompt never appeared')
             return 1
         time.sleep(0.5)
@@ -309,9 +309,15 @@ def main():
         check('C desktop exits back to the terminal',
               wait_for('GUI exited, returning to terminal', 60))
 
-        # ---- desktop is the default entry point ----------------------------
-        check('boot presentation unchanged (startgui is still an explicit command)',
-              'Type \'startgui\' to launch GUI interface' in log_text())
+        # ---- the kernel console is the default entry point -----------------
+        # Only the boot portion up to the kernel console banner is frozen here:
+        # later lines (e.g. "Starting SutureOS desktop...") legitimately name
+        # the distribution.
+        boot = log_text().split('SutureKernel console', 1)[0]
+        check('boot enters the kernel console with SutureKernel-only branding',
+              'SutureKernel console' in log_text() and
+              'suturekernel# ' in log_text() and
+              'SutureOS' not in boot)
     finally:
         try:
             q.hmp('quit')

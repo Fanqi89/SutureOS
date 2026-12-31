@@ -47,8 +47,8 @@ extern int squashfs_mount(int drive, uint32_t start_lba);
 
 #include "smp.h"    /* per-CPU state for the `cpus` command + work queue draining */
 
-/* Global shell state */
-static struct shell_state g_shell = {0};
+/* Global shell state (kconsole.c only reads its prompt for su/login). */
+struct shell_state g_shell = {0};
 
 /* Command table */
 
@@ -292,27 +292,27 @@ static void shell_kbd_fill(int budget)
 }
 
 
-int console_getc(void) {
-    if (g_kbd_tail == g_kbd_head) {
-        shell_kbd_fill(16);                 /* refill: one poll is not enough */
-        if (g_kbd_tail == g_kbd_head) return -1;
-    }
-    {
-        const char c = g_kbd_ring[g_kbd_tail];
-        g_kbd_tail = (g_kbd_tail + 1) % SHELL_KBD_RING;
-        return (int)c;
-    }
-}
+/* console_getc() is provided by the kernel console (kernel/core/kconsole.c):
+ * the SutureOS distribution now boots into that console, which forwards every
+ * non-kernel command line to shell_process_line() below.  shell_run() (the
+ * old dedicated shell loop) is only an alternate entry point; its keyboard
+ * refill stays, but it reads through the kernel console's getc. */
+static void shell_kbd_drain_to_ring(void) { shell_kbd_fill(8); }
 
-/* Keep the prompt in sync with the effective identity:
- *   root       -> "sutureos# "      (historical prompt; docs/tests rely on it)
- *   other user -> "user@sutureos$ "
- */
+/* The kernel console owns the prompt line: every prompt printed by the
+ * kernel console is the kernel's own "suturekernel# ".  The distribution
+ * shell keeps g_shell.prompt in sync (su/login change the identity) and its
+ * own shell_run() path still prints it, but the command functions no longer
+ * print a distribution prompt after returning to the console. */
+static int g_kernel_prompt = 1;
+
+void shell_set_kernel_prompt(int on) { g_kernel_prompt = on ? 1 : 0; }
+
 void shell_refresh_prompt(void) {
     if (cred_euid() == 0) {
-        strcpy(g_shell.prompt, "sutureos# ");
+        strcpy(g_shell.prompt, "suturekernel# ");
     } else {
-        snprintf(g_shell.prompt, sizeof(g_shell.prompt), "%s@sutureos$ ",
+        snprintf(g_shell.prompt, sizeof(g_shell.prompt), "%s@suturekernel$ ",
                  cred_username());
     }
 }
@@ -333,7 +333,7 @@ void shell_init(void) {
     g_shell.fg_color = TERM_COLOR_WHITE;
     g_shell.bg_color = TERM_COLOR_BLACK;
     g_shell.running = true;
-    strcpy(g_shell.prompt, "sutureos# ");
+    strcpy(g_shell.prompt, "suturekernel# ");
     /* NOTE: the screen is owned by the kernel terminal (flanterm) / fbcon,
      * both initialised by kmain. A previous version called
      * fbcon_init(0,0,0,0,0) here, which clobbered that state whenever the
@@ -396,16 +396,18 @@ int shell_run(void) {
      * when the task is started directly, without an explicit shell_init(). */
     shell_init();
 
-    /* Boot presentation: the scrolling English log has done its job - wipe it
-     * and show the system name, then hand the user a clean terminal. */
-    extern void boot_banner_draw(void);
-    boot_banner_draw();
-
-    shell_puts("\n");
-    shell_puts("Welcome to SutureOS Terminal\n");
-    shell_puts("Type 'help' for available commands\n");
-    shell_puts("Type 'startgui' to launch GUI interface\n\n");
-    
+    /* The default entry is the kernel console (kernel/core/kconsole.c), which
+     * forwards distribution commands here.  shell_run() is only used when an
+     * image starts the distribution shell directly: then the old welcome is
+     * still fine.  g_boot_complete must be set so shell_scroll_message() logs
+     * as before. */
+    if (!g_kernel_prompt) {
+        extern void boot_banner_draw(void);
+        boot_banner_draw();
+        shell_puts("\n");
+        shell_puts("Welcome to SutureOS Terminal\n");
+        shell_puts("Type 'help' for available commands\n");
+    }
     g_boot_complete = true;
     
     while (g_shell.running) {
@@ -416,7 +418,7 @@ int shell_run(void) {
         /* One prompt per command line; refresh it first so `su` / `sudo -i`
          * show up immediately (root keeps the historical `sutureos# `). */
         shell_refresh_prompt();
-        shell_puts(g_shell.prompt);
+        if (!g_kernel_prompt) shell_puts(g_shell.prompt);
 
         /* Read a line. While no key is pending, spin with a bounded pause
          * instead of re-printing the prompt. NOTE: deliberately no
@@ -427,11 +429,8 @@ int shell_run(void) {
         for (;;) {
             int c = console_getc();
             if (c < 0) {
-                /* Refill the input ring first: keys must not wait behind the
-                 * SMP/NIC work below, or they are dropped by the 8042. */
-                shell_kbd_fill(8);
-                if (g_kbd_tail != g_kbd_head) continue;
-                /* Nothing to read: the BSP is idle here, so it also drains the
+                /* console_getc() already refilled the kernel console ring.
+                 * Nothing to read: the BSP is idle here, so it also drains the
                  * SMP work queue (the APs drain it in their own idle loops).
                  * This is what makes queued kernel work run even when only the
                  * BSP has anything to do. */
@@ -669,7 +668,7 @@ static int startgui_classic(int argc, char **argv) {
         extern int persist_flush(void);
         if (persist_present()) (void)persist_flush();
     }
-    shell_puts(g_shell.prompt);
+    if (!g_kernel_prompt) shell_puts(g_shell.prompt);
     return ret;
 }
 
@@ -677,6 +676,27 @@ static int startgui_classic(int argc, char **argv) {
  * taskbar, start menu). The frozen C desktop moved to `startgui-classic`; if the
  * Rust object is not linked the command falls back to it honestly instead of
  * pretending to start a desktop. */
+/* An installer run that did NOT select the GUI/extra-features option writes
+ * `gui=no` into /SUTUREOS/INSTALLED.  Such a system is a terminal-only
+ * SutureKernel install: startgui must fail honestly instead of finding some
+ * leftover desktop path.  1 = this install has no GUI by choice. */
+static const char *shell_find_sub(const char *hay, const char *needle);
+static int shell_installed_without_gui(void) {
+    extern int vfs_open(const char *, int);
+    extern int vfs_read(int, void *, uint32_t);
+    extern int vfs_close(int);
+    char buf[384];
+    int fd, n, nogui = 0;
+    fd = vfs_open("/mnt/sys/SUTUREOS/INSTALLED", 1 /* VFS_O_RDONLY */);
+    if (fd < 0) return 0;
+    n = vfs_read(fd, buf, (uint32_t)sizeof(buf) - 1u);
+    (void)vfs_close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    if (shell_find_sub(buf, "gui=no") != NULL) nogui = 1;
+    return nogui;
+}
+
 int shell_cmd_startgui(int argc, char **argv) {
     extern int slint_gui_run_shell(void);
     extern int slint_gui_linked(void);
@@ -689,9 +709,18 @@ int shell_cmd_startgui(int argc, char **argv) {
         (strcmp(argv[1], "classic") == 0 || strcmp(argv[1], "test") == 0)) {
         return startgui_classic(argc, argv);
     }
+    if (shell_installed_without_gui()) {
+        shell_puts("startgui: this installed system was set up without the GUI "
+                   "(terminal-only install)\n");
+        return -1;
+    }
     if (!slint_gui_linked()) {
-        shell_puts("startgui: Rust GUI object not linked, using the C desktop\n");
-        return startgui_classic(argc, argv);
+        /* No GUI in this image: report an error, like a kernel asked for a
+         * distro tool it does not have.  (The C desktop is a distribution
+         * legacy path, not something `startgui` silently falls back to.) */
+        shell_puts("startgui: this image has no GUI (Rust desktop not linked)\n");
+        shell_puts("startgui: use a SutureOS distribution image with a GUI\n");
+        return -1;
     }
     shell_scroll_message("Starting SutureOS desktop...");
     console_screen_enable(0);
@@ -722,8 +751,36 @@ int shell_cmd_startgui(int argc, char **argv) {
         extern int persist_flush(void);
         if (persist_present()) (void)persist_flush();
     }
-    shell_puts(g_shell.prompt);
+    if (!g_kernel_prompt) shell_puts(g_shell.prompt);
     return r;
+}
+
+/* Boot mode "gui": kmain starts this instead of the kernel console, so a
+ * SutureOS image with a GUI goes straight to the desktop.  It is the same
+ * startgui path (ring-3 /mnt/fat/GUISHELL when present, in-kernel runner
+ * otherwise) and returns an error when the image has no GUI. */
+int suturekernel_gui(void)
+{
+    extern int slint_gui_linked(void);
+    shell_init();
+    shell_set_kernel_prompt(0);
+    g_boot_complete = true;
+    if (shell_installed_without_gui()) {
+        shell_puts("SutureKernel: boot mode 'gui' requested but this installed "
+                   "system was set up without the GUI (terminal-only install)\n");
+        return -1;
+    }
+    if (!slint_gui_linked()) {
+        shell_puts("SutureKernel: boot mode 'gui' requested but this image has no GUI\n");
+        return -1;
+    }
+    {
+        char arg0[] = "startgui";
+        char *argv[2];
+        argv[0] = arg0;
+        argv[1] = NULL;
+        return shell_cmd_startgui(1, argv);
+    }
 }
 
 /* Explicit alias for the legacy C desktop (documented in the README). */
@@ -759,7 +816,7 @@ int shell_cmd_startgui_user(int argc, char **argv) {
         extern int persist_flush(void);
         if (persist_present()) (void)persist_flush();
     }
-    shell_puts(g_shell.prompt);
+    if (!g_kernel_prompt) shell_puts(g_shell.prompt);
     return r;
 }
 
@@ -808,7 +865,7 @@ int shell_cmd_guislint(int argc, char **argv) {
     console_screen_enable(1);
     if (term_available()) term_clear();
     shell_puts("guislint: frame shown, back to terminal\n");
-    shell_puts(g_shell.prompt);
+    if (!g_kernel_prompt) shell_puts(g_shell.prompt);
     return 0;
 }
 
@@ -864,7 +921,7 @@ int shell_cmd_guishell(int argc, char **argv) {
         return -1;
     }
     shell_puts("guishell: back to terminal\n");
-    shell_puts(g_shell.prompt);
+    if (!g_kernel_prompt) shell_puts(g_shell.prompt);
     return 0;
 }
 

@@ -163,12 +163,23 @@ composition.
 ```
 
 The reusable kernel core has its own name, **SutureKernel**, and a standalone
-headless build profile (no GUI, no in-kernel shell, no Wayland server, no Rust
-GUI): `python3 scripts/build_suturekernel.py` produces `build/suturekernel.elf`,
+build profile (no GUI, no distribution shell, no Wayland server, no Rust GUI):
+`python3 scripts/build_suturekernel.py` produces `build/suturekernel.elf`,
 `build/kcore/libsuturekernel.a` and a bootable `build/suturekernel.iso`, while
-SutureOS remains the full reference distribution built on that kernel. See
-[docs/suturekernel.md](docs/suturekernel.md) for the boundary, the adopter init
-hook (`int suturekernel_main(void)`) and the QEMU acceptance.
+SutureOS remains the full reference distribution built on that kernel.
+
+Since v0.76 both build lines boot into **SutureKernel's own kernel terminal**
+(`suturekernel_console`): the screen shows only SutureKernel's name/version,
+never the distribution name/version and never a "type startgui" hint. Built-in
+commands are `help`, `version`, `uptime`, `freemem`, `clear`, `echo`, `reboot`
+and `shutdown`; in the full image every other line is handed to the SutureOS
+distribution shell, while the core image reports distribution commands such as
+`startgui` as unavailable. `startgui` itself is not hard-wired: it succeeds only
+in an image that actually links a GUI. `/SutureOS (direct GUI)` (`cmdline: gui`)
+skips the terminal and boots straight into the desktop. See
+[docs/suturekernel.md](docs/suturekernel.md) for the boundary, the optional
+adopter init hook (`int suturekernel_main(void)`), the QEMU acceptance and the
+reverse test `scripts/kcore_reverse_test.py`.
 
 Repository layout (abridged):
 

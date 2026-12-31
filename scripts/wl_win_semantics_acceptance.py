@@ -168,7 +168,7 @@ def main():
             q.hmp('mouse_button 0')
             time.sleep(0.30)
 
-        if not wait_for('sutureos#', 260):
+        if not wait_for('suturekernel#', 260):
             print('[wlsem] shell prompt never appeared')
             return 1
         time.sleep(0.5)
@@ -202,7 +202,7 @@ def main():
 
         check('client finished its own checks',
               wait_for('[wltwo] RESULT PASS', 200))
-        wait_for('sutureos#', 90)
+        wait_for('suturekernel#', 90)
 
         log = log_text()
 

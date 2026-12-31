@@ -289,7 +289,7 @@ def main():
     marks = {}
 
     def actions1(q, ser):
-        ser.wait_for(r'sutureos# ', timeout=180, name='shell prompt')
+        ser.wait_for(r'suturekernel# ', timeout=180, name='shell prompt')
         time.sleep(0.8)
         q.keys('startgui')
         ser.wait_for(r'\[gui-shell\] shell: loop', timeout=150, name='desktop loop')
@@ -447,7 +447,7 @@ def main():
 
     # ---- persistence: reboot on the same volume, no fixture rebuild -------
     def actions2(q, ser):
-        ser.wait_for(r'sutureos# ', timeout=180, name='shell prompt (reboot)')
+        ser.wait_for(r'suturekernel# ', timeout=180, name='shell prompt (reboot)')
         time.sleep(0.8)
         q.keys('startgui')
         ser.wait_for(r'\[gui-shell\] shell: loop', timeout=150, name='desktop loop (reboot)')

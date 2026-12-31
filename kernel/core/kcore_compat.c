@@ -1,9 +1,12 @@
 /* SutureKernel core-profile compatibility shims.
  *
- * These are the only symbols the shared kernel sources expect from the
- * excluded in-kernel application layer.  A distribution image supplies its own
- * init task (suturekernel_main) and may replace this file if it wants a real
- * shell or command dispatcher.
+ * Only the *application-layer* seams live here.  The core keeps its own
+ * terminal (kernel/term: flanterm + CJK + log ring) and its own kernel console
+ * (kernel/core/kconsole.c), so terminal symbols are real and NOT stubbed.
+ *
+ * shell_process_line() is the single seam shared kernel code expects from the
+ * SutureOS shell (sudo/login call it).  In the core there is no distribution
+ * shell: the kernel console handles its own commands instead.
  */
 #include <stdint.h>
 
@@ -12,23 +15,8 @@
 int shell_process_line(const char *line)
 {
     (void)line;
-    return -1;  /* no in-kernel shell in the core image */
+    return -1;  /* no distribution shell linked in the core image */
 }
-
-/* tty.c is core VFS code and asks the terminal renderer for its geometry.
- * The core profile has no flanterm/renderer, only fbcon + serial output. */
-int term_available(void) { return 0; }
-unsigned int term_cols(void) { return 0; }
-unsigned int term_rows(void) { return 0; }
-
-/* Serial console callbacks normally provided by term/log_ring.  The core
- * profile only emits through fbcon/serial; no renderer and no log ring. */
-void log_ring_putc(char c) { (void)c; }
-void term_putc(char c) { (void)c; }
-void term_refresh(void) {}
-
-/* No interactive kernel input in the core image. */
-int console_getc(void) { return -1; }
 
 /* Named Wayland endpoints are part of the optional GUI service layer.  The
  * core keeps the reserved probe ABI numbers but reports ENOSYS. */

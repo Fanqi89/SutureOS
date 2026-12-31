@@ -164,8 +164,21 @@ def run_qemu(disk, serial_log, extra_args, phase):
     return proc
 
 
-def wait_ready(qmp, serial, timeout=180):
-    serial.wait_for(r"sutureos# ", timeout=timeout, name="shell prompt")
+def wait_ready(qmp, serial, timeout=180, login=None):
+    """Wait for the console prompt.
+
+    An INSTALLED system (booted from its own disk, /SUTUREOS/INSTALLED) shows
+    the login gate first; pass login=(user, password) to satisfy it. The ISO
+    install medium never asks, so the default only waits for the prompt."""
+    if login is not None:
+        user, pw = login
+        serial.wait_for(r"SutureKernel login: ", timeout=timeout, name="login prompt")
+        qmp.type(user)
+        qmp.key("ret")
+        serial.wait_for(r"Password: ", timeout=20, name="password prompt")
+        qmp.type(pw)
+        qmp.key("ret")
+    serial.wait_for(r"suturekernel# ", timeout=timeout, name="shell prompt")
     return qmp
 
 
@@ -215,6 +228,8 @@ def phase1_install(disk, serial_log, checker):
         serial.wait_for(r"repeat user password", timeout=10)
         qmp.type(USER_PW)
         qmp.key("ret")
+        serial.wait_for(r"Install extra features and the GUI desktop", timeout=10)
+        type_cmd("y")
         m = serial.wait_for(r"^\[install\] done \(drive (\d+), partition LBA (\d+), "
                             r"root_password=(\w+), user=(\w+)\)",
                             # v0.74 (M3): the installed system now also carries the
@@ -493,7 +508,7 @@ def phase3_boot_from_disk(image, serial_log, checker):
         serial.wait_for(r"multiboot1: Loading executable `boot\(\):/kernel\.elf`",
                         timeout=60, name="Limine loading the kernel from the FAT32 volume")
         checker.check(True, "Limine loads boot():/kernel.elf from the installed volume")
-        serial.wait_for(r"version 0\.\d+\.\d+-alpha", timeout=120, name="kernel banner")
+        serial.wait_for(r"SutureKernel 0\.\d+\.\d+-alpha", timeout=120, name="kernel banner")
         checker.check(True, "kernel banner shown (boot presentation intact)")
         m = serial.wait_for(r"^\[sys\] installed system volume \(drive (\d+)\): "
                             r"(?:seeded|restored) (\d+) file\(s\)", timeout=90,
@@ -503,8 +518,19 @@ def phase3_boot_from_disk(image, serial_log, checker):
         checker.check(int(m.group(2)) >= 5,
                       "kernel seeded/restored the /etc files from the volume",
                       m.group(2))
-        serial.wait_for(r"sutureos# ", timeout=60, name="shell prompt from the disk boot")
-        checker.check(True, "terminal shell prompt reached (booted from hard disk)")
+        # An INSTALLED system boots into the login gate (the ISO stays
+        # password-free). Log in as root with the password chosen in phase 1.
+        serial.wait_for(r"SutureKernel login: ", timeout=60,
+                        name="login prompt from the disk boot")
+        checker.check(True, "installed system asks for a username before the shell")
+        qmp.type("root")
+        qmp.key("ret")
+        serial.wait_for(r"Password: ", timeout=20, name="root password prompt")
+        qmp.type(ROOT_PW)
+        qmp.key("ret")
+        serial.wait_for(r"suturekernel# ", timeout=60,
+                        name="shell prompt after logging in on the installed disk")
+        checker.check(True, "root logged in with the installer password and reached the shell")
 
         def run(cmd):
             qmp.type(cmd)
@@ -522,15 +548,26 @@ def phase3_boot_from_disk(image, serial_log, checker):
                             name="root hash loaded from the volume")
         checker.check(True, "/etc/shadow hash loaded from the volume after reboot")
 
-        # su alice with the password set during installation: the real proof that
-        # the installed hash works through userdb.c.
+        # su alice: the session is root here, and a root session never needs a
+        # password for su (the same rule as Linux and the multiuser gate). The
+        # installed /etc/shadow hash is proven by the "login" check further down.
         run("su " + USER_NAME)
-        serial.wait_for(r"[Pp]assword", timeout=20, name="su password prompt")
+        serial.wait_for(rf"{USER_NAME}@suturekernel\$ ", timeout=30,
+                        name="prompt switched to the installed user")
+        checker.check(True, f"su {USER_NAME} switched to the installed account")
+
+        # The installed password hash is proven through `login`, which always
+        # asks for the password (unlike `su` from a root session).
+        run("exit")
+        serial.wait_for(r"suturekernel# ", timeout=30, name="back to root")
+        run("login " + USER_NAME)
+        serial.wait_for(r"[Pp]assword", timeout=20, name="login password prompt")
         qmp.type(USER_PW)
         qmp.key("ret")
-        serial.wait_for(rf"{USER_NAME}@sutureos\$ ", timeout=30,
-                        name="prompt switched to the installed user")
-        checker.check(True, f"su {USER_NAME} succeeded with the installed password")
+        serial.wait_for(rf"{USER_NAME}@suturekernel\$ ", timeout=30,
+                        name="login accepted the installed password")
+        checker.check(True,
+                      f"login {USER_NAME} accepted the password set during installation")
         run("whoami")
         serial.wait_for(rf"^{USER_NAME}\s*$", timeout=20, name="whoami output")
         checker.check(True, f"whoami reports {USER_NAME} (identity from the volume)")

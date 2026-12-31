@@ -206,7 +206,7 @@ def main():
           '[vgpu]' not in text2 and '[vga2d]' not in text2,
           'no virtio-gpu lines')
     check('-vga std still reaches the shell prompt',
-          'Welcome to SutureOS Terminal' in text2, 'terminal banner')
+          'SutureKernel console' in text2, 'terminal banner')
 
     ok = sum(1 for _, c, _ in checks if c)
     print('\nchecks=%d ok=%d fail=%d' % (len(checks), ok, len(checks) - ok))

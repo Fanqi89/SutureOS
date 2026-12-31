@@ -112,7 +112,7 @@ def main():
         q = Qmp(QMP_PORT)
         deadline = time.time() + 150
         while time.time() < deadline:
-            if 'sutureos# ' in read_log():
+            if 'suturekernel# ' in read_log():
                 break
             time.sleep(1.0)
         else:

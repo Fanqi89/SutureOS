@@ -512,6 +512,13 @@ static const char k_limine_conf[] =
     "    comment: SutureOS - a stitched-together hobby OS kernel (GPL-3.0)\n"
     "    protocol: multiboot\n"
     "    path: boot():/kernel.elf\n"
+    "    cmdline: installed\n"
+    "\n"
+    "/SutureOS (direct GUI)\n"
+    "    comment: SutureOS - skip the kernel terminal and boot straight into the desktop\n"
+    "    protocol: multiboot\n"
+    "    path: boot():/kernel.elf\n"
+    "    cmdline: gui installed\n"
     "\n"
     "/SutureOS (verbose)\n"
     "    comment: SutureOS - verbose boot with full self-test output\n"
@@ -519,8 +526,29 @@ static const char k_limine_conf[] =
     "    path: boot():/kernel.elf\n"
     "    cmdline: verbose\n";
 
+/* Terminal-only install (the GUI/extra-features question answered "no"):
+ * no direct-GUI entry, only the plain terminal boot and the verbose entry. */
+static const char k_limine_conf_nogui[] =
+    "# SutureOS installed system (terminal-only, written by the installer)\n"
+    "timeout: 0\n"
+    "default_entry: 1\n"
+    "serial: yes\n"
+    "\n"
+    "/SutureOS\n"
+    "    comment: SutureOS terminal-only (SutureKernel + shell, no GUI)\n"
+    "    protocol: multiboot\n"
+    "    path: boot():/kernel.elf\n"
+    "    cmdline: installed\n"
+    "\n"
+    "/SutureOS (verbose)\n"
+    "    comment: SutureOS - verbose boot with full self-test output\n"
+    "    protocol: multiboot\n"
+    "    path: boot():/kernel.elf\n"
+    "    cmdline: installed verbose\n";
+
 static int inst_install(int drive, const char *root_pw,
-                        const char *user_name, const char *user_pw) {
+                        const char *user_name, const char *user_pw,
+                        int want_gui) {
     struct inst_disk *d = NULL;
     struct fat32_geometry geo;
     uint32_t part_start = INST_PART_START;
@@ -611,7 +639,7 @@ static int inst_install(int drive, const char *root_pw,
     /* v0.74 (M3): the ring-3 desktop shell ELF.  startgui runs it from the
      * system volume (user/guishell + scripts/build_guishell.py); an installed
      * system without it still boots and falls back to the in-kernel runner. */
-    {
+    if (want_gui) {
         static const char *const guishell_names[] = {
             "GUISHELL", "guishell", "system/bin/guishell", "SYSTEM/BIN/GUISHELL"
         };
@@ -624,9 +652,13 @@ static int inst_install(int drive, const char *root_pw,
         } else {
             inst_puts("[install] GUISHELL not on the medium (startgui will fall back to the in-kernel runner)\n");
         }
+    } else {
+        inst_puts("[install] GUI/extra features not selected: this install is a "
+                  "terminal-only SutureKernel system (no GUISHELL)\n");
     }
 
-    if (inst_write_text("/mnt/target/limine.conf", k_limine_conf) != 0) return -1;
+    if (inst_write_text("/mnt/target/limine.conf",
+                        want_gui ? k_limine_conf : k_limine_conf_nogui) != 0) return -1;
 
     /* 5. marker + accounts */
     {
@@ -637,10 +669,12 @@ static int inst_install(int drive, const char *root_pw,
                  "kernel=/kernel.elf\n"
                  "bootloader=limine-bios\n"
                  "root_password=%s\n"
-                 "user=%s\n",
+                 "user=%s\n"
+                 "gui=%s\n",
                  (unsigned)part_start,
                  (root_pw && root_pw[0]) ? "set" : "none",
-                 (user_name && user_name[0]) ? user_name : "none");
+                 (user_name && user_name[0]) ? user_name : "none",
+                 want_gui ? "yes" : "no");
         if (inst_write_text("/mnt/target/SUTUREOS/INSTALLED", marker) != 0) return -1;
     }
     inst_puts("[install] writing /etc (passwd, shadow, group, sudoers, motd) ...\n");
@@ -673,7 +707,24 @@ static int inst_install(int drive, const char *root_pw,
         snprintf(src, sizeof(src), "%d", d->drive);
         if (vfs_mount(src, "/mnt/sys", "fat32") == VFS_OK) {
             extern int persist_detect(void);
+            extern int persist_restore(void);
             (void)persist_detect();
+            /* The ramfs /etc is still the FACTORY SEED here (root/root,
+             * user/user): only /mnt/target/etc carries the password chosen in
+             * this wizard.  Arming the mirror without this restore makes the
+             * next persist_flush() (`sync`, GUI exit, shutdown, reboot) copy
+             * the seed over PERSIST/etc, and the first reboot then rejects the
+             * installed password.  Reading PERSIST back makes the ramfs agree
+             * with what is on disk, so every later flush is a no-op for the
+             * account files. */
+            if (persist_restore() > 0) {
+                /* Re-parse the accounts that were just read back: the in-memory
+                 * user database still holds the factory seed otherwise. */
+                extern int userdb_init(void);
+                extern int sudo_init(void);
+                (void)userdb_init();
+                (void)sudo_init();
+            }
             console_printf("[install] system volume mounted at /mnt/sys, "
                            "persistence active for this session\n");
         } else {
@@ -980,9 +1031,18 @@ int installer_run(void) {
         }
     }
 
-    if (inst_install(drive, root_pw, user_name, user_pw) != 0) {
+    /* optional extra features + GUI: answer N installs a terminal-only system */
+    {
+        int want_gui = 0;
+        inst_puts("Install extra features and the GUI desktop? [Y/n]: ");
+        if (inst_readline("", answer, sizeof(answer), 1) < 0) return -1;
+        if (answer[0] == 'n' || answer[0] == 'N') want_gui = 0;
+        else want_gui = 1;               /* default: yes (full SutureOS) */
+        console_printf("[install] GUI/extra features: %s\n", want_gui ? "yes" : "no");
+        if (inst_install(drive, root_pw, user_name, user_pw, want_gui) != 0) {
         inst_puts("[install] FAILED - see the messages above.\n");
-        return -1;
+            return -1;
+        }
     }
     return 0;
 }

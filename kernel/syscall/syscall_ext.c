@@ -21,6 +21,14 @@
 /* 100 Hz scheduler tick, the only clock source in this kernel. */
 extern volatile uint64_t g_tick_count;
 
+/* Monotonic nanoseconds from kernel/time/time_source.c (HPET when present, the
+ * 100 Hz tick otherwise).  Kernel-internal waits use this directly instead of
+ * re-entering SYS_NANOSLEEP with a stack timespec: the syscall's EL0 pointer
+ * check rightly rejects a kernel address, which made every such sleep a no-op
+ * (v0.76 libc regression: epoll_wait(60) returned after ~43 ms with 60 bad-ptr
+ * lines; clock_nanosleep TIMER_ABSTIME returned EINTR at once). */
+extern uint64_t syscalls2_now_ns(void);
+
 /* ===================== small helpers ============================ */
 
 static uint64_t ok_rc(int64_t v) { return (uint64_t)v; }
@@ -373,7 +381,6 @@ static uint64_t sys_ext_epoll_wait(uint64_t epfd, uint64_t events_va,
 {
     sys_ext_epoll_t *e = ep_from_fd(epfd);
     sys_ext_epoll_event_t local[EPOLL_MAX_FDS_];
-    uint64_t waited = 0;
     (void)a5; (void)a6;
 
     if (e == NULL) return err_rc(EBADF);
@@ -394,17 +401,23 @@ static uint64_t sys_ext_epoll_wait(uint64_t epfd, uint64_t events_va,
             return ok_rc(ready);
         }
         if ((int64_t)timeout_ms > 0) {
-            const uint64_t slice = 1;
-            if (waited >= (uint64_t)timeout_ms) return 0;
-            (void)slice;
-            {
-                sys_ext_timespec_t ts;
-                ts.sec = 0;
-                ts.nsec = 1000000;                     /* 1 ms, i.e. one tick */
-                (void)call(SYS_NANOSLEEP, (uint64_t)(uintptr_t)&ts, 0, 0, 0, 0, 0);
+            /* Real deadline on the kernel monotonic clock: poll the interest list
+             * again on every pass, give up exactly when the timeout has elapsed. */
+            const uint64_t deadline_ns = syscalls2_now_ns() +
+                                         (uint64_t)timeout_ms * 1000000ull;
+            for (;;) {
+                if (syscalls2_now_ns() >= deadline_ns) return 0;
+                {
+                    int r2 = ep_poll_once(e, 0, local, (int)maxevents);
+                    if (r2 < 0) return err_rc(EINVAL);
+                    if (r2 > 0) {
+                        memcpy((void *)(uintptr_t)events_va, local,
+                               (size_t)r2 * EPOLL_EVENT_SZ);
+                        return ok_rc(r2);
+                    }
+                }
+                __asm__ volatile("pause");
             }
-            waited++;
-            continue;
         }
         /* timeout_ms < 0: wait for an event, in 500 ms slices so a killed peer
          * cannot wedge the kernel forever without the caller noticing */
@@ -456,7 +469,6 @@ static uint64_t sys_ext_clock_nanosleep(uint64_t clock_id, uint64_t flags,
                                         uint64_t a5, uint64_t a6)
 {
     const sys_ext_timespec_t *req = (const sys_ext_timespec_t *)(uintptr_t)req_va;
-    sys_ext_timespec_t rel;
     int64_t want, cur, delta;
     (void)a5; (void)a6;
 
@@ -479,9 +491,16 @@ static uint64_t sys_ext_clock_nanosleep(uint64_t clock_id, uint64_t flags,
         cur = (int64_t)syscalls2_clock_now_ns(clock_id);
         delta = want - cur;
         if (delta <= 0) return 0;
-        rel.sec = delta / 1000000000;
-        rel.nsec = delta % 1000000000;
-        req = &rel;
+        /* Wait on the kernel clock directly: the relative path below passes the
+         * caller's user timespec to SYS_NANOSLEEP, while &rel lives on this
+         * kernel stack and would be rejected by the EL0 pointer check. */
+        {
+            const uint64_t deadline_ns = syscalls2_now_ns() + (uint64_t)delta;
+            while (syscalls2_now_ns() < deadline_ns) {
+                __asm__ volatile("pause");
+            }
+        }
+        return 0;
     }
     /* clock_nanosleep does not report the remaining time */
     (void)rem_va;

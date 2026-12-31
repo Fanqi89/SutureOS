@@ -222,7 +222,7 @@ def phase_virtio_gpu(checks):
             for ch in text:
                 key('spc' if ch == ' ' else ch)
 
-        wait_for(lambda: 'sutureos# ' in log_text(LOG), 240, 'the shell prompt')
+        wait_for(lambda: 'suturekernel# ' in log_text(LOG), 240, 'the shell prompt')
         checks.append(('boot: no framebuffer (serial console only)',
                        'no framebuffer - serial console only' in log_text(LOG), ''))
         checks.append(('boot: self-tests still 16/16',
@@ -389,7 +389,7 @@ def phase_default_boot(checks):
     q = None
     try:
         q = Qmp(PORT_STD)
-        wait_for(lambda: 'sutureos# ' in log_text(LOG_STD), 240, 'the shell prompt')
+        wait_for(lambda: 'suturekernel# ' in log_text(LOG_STD), 240, 'the shell prompt')
         time.sleep(0.7)
         dump(q, SHOT_STD, 0.4)
         time.sleep(0.7)

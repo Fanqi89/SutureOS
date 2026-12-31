@@ -117,7 +117,7 @@ def guest_checks(checks):
         ('kernel sees multiboot magic', '[boot] multiboot magic OK'),
         ('kernel framebuffer hand-off', '[fb] ready: 1024x768 32 bpp'),
         ('console reaches the shell/selftest tail', '[stitch] selftests:'),
-        ('kernel reached the interactive shell', 'sutureos# '),
+        ('kernel reached the interactive shell', 'suturekernel# '),
     ]
     for name, needle in want:
         checks.append((name, needle in log))

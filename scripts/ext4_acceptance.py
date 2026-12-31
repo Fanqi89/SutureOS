@@ -170,7 +170,7 @@ def wait_for_prompt(proc, path, timeout=300):
     serial log tail) if QEMU dies early instead of raising from the QMP connect."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if 'sutureos# ' in logtext(path):
+        if 'suturekernel# ' in logtext(path):
             return True
         if proc.poll() is not None:
             print('[ext4] QEMU exited early (rc=%s); serial log tail:' % proc.returncode)

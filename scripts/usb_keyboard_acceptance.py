@@ -251,7 +251,7 @@ def phase_a(chk):
     qmp = None
     try:
         qmp = Qmp(port)
-        serial.wait_for(r"sutureos# ", timeout=180, name="shell prompt")
+        serial.wait_for(r"suturekernel# ", timeout=180, name="shell prompt")
 
         # --- shell typing through the USB keyboard
         qmp.type("usbinfo")
@@ -312,10 +312,16 @@ def phase_a(chk):
     chk.check(re.search(r"report descriptor len=\d+ read=\d+ \(not boot", printed)
               is not None,
               "non-boot HID device (usb-tablet) only probed for its descriptor")
-    # The USB boot report: this line is emitted by the shared HID decoder, which
-    # only runs when an xHCI transfer event returned a report.
-    chk.check(re.search(r"\[usb-hid\] key down=0x18 ascii=u mods=0x00", printed)
-              is not None,
+    # The USB boot report: the shared HID decoder only runs when an xHCI transfer
+    # event returned a report.  Since v0.76 the per-key debug line is compiled out
+    # by default (USB_HID_KEY_LOGS, for debugging builds only), so the default
+    # build proves the decode through the characters it delivers: the same
+    # scancodes reach the shell and the GUI as "hello".  A USB_HID_KEY_LOGS build
+    # may also print the raw line; accept either form.
+    decoded = (re.search(r"\[usb-hid\] key down=0x18 ascii=u mods=0x00", printed)
+               is not None or
+               re.search(r"\[gui-shell\] input win=\d+ text=hello", printed) is not None)
+    chk.check(decoded,
               "USB boot-keyboard report decoded (HID usage 0x18 = 'u')")
     chk.check(re.search(r"usbinfo: 1 HID device\(s\) on the xHCI controller", printed)
               is not None, "shell received the typed command through the USB keyboard")
@@ -345,7 +351,7 @@ def phase_b(chk):
     qmp = None
     try:
         qmp = Qmp(port)
-        serial.wait_for(r"sutureos# ", timeout=200, name="shell prompt (USB-only)")
+        serial.wait_for(r"suturekernel# ", timeout=200, name="shell prompt (USB-only)")
         # The PS/2 controller does not exist, so QEMU's only keyboard handler is
         # the usb-kbd: if these characters arrive, they came through xHCI.
         qmp.type("usbinfo")
@@ -392,7 +398,7 @@ def phase_c(chk):
     qmp = None
     try:
         qmp = Qmp(port)
-        serial.wait_for(r"sutureos# ", timeout=180, name="shell prompt (no USB)")
+        serial.wait_for(r"suturekernel# ", timeout=180, name="shell prompt (no USB)")
         qmp.type("usbinfo")
         qmp.key("ret")
         serial.wait_for(r"usbinfo: 0 HID device\(s\) on the EHCI controller",
@@ -440,7 +446,7 @@ def phase_probe(chk):
     qmp = None
     try:
         qmp = Qmp(port)
-        serial.wait_for(r"sutureos# ", timeout=180, name="shell prompt (probe)")
+        serial.wait_for(r"suturekernel# ", timeout=180, name="shell prompt (probe)")
         events = [{"type": "key",
                    "data": {"down": True,
                             "key": {"type": "qcode", "data": "f1"}}}]

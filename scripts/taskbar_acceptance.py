@@ -77,7 +77,7 @@ def main():
             time.sleep(0.45)
 
         for _ in range(150):
-            if 'sutureos# ' in log_text():
+            if 'suturekernel# ' in log_text():
                 break
             time.sleep(1)
         for _ in range(5):

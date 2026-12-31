@@ -260,7 +260,7 @@ def main():
     check('the C runner honoured it (one frame later)',
           'exit to terminal (start menu)' in text)
     check('the terminal prompt is back after the desktop exits',
-          text.count('sutureos#') >= 2, 'sutureos# x%d' % text.count('sutureos#'))
+          text.count('suturekernel#') >= 2, 'suturekernel# x%d' % text.count('suturekernel#'))
     check('no kernel PANIC', 'PANIC' not in text)
 
     ok = sum(1 for _, c, _ in checks if c)

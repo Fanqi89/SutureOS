@@ -8,6 +8,14 @@ in the repository.
 
 ## [Unreleased]
 
+## [v0.76.0-alpha] — 2026-12-31
+
+发布正文见 `docs/release-notes-v0.76.0-alpha.md`。**内核自带终端 + 独立内核版本号**：完整版与核心版默认都进入 SutureKernel 内核终端（`suturekernel_console`），终端上只显示 SutureKernel 的名称/版本，不显示 SutureOS 的系统信息、版本号或“输入 startgui 进入桌面”的提示。内建命令 `help`/`version`/`uptime`/`freemem`/`clear`/`echo`/`reboot`/`shutdown`；完整版把其余命令交给发行版 shell，核心版对 `startgui` 等发行版命令明确报不可用。`startgui` 不再写死：镜像链接了 GUI 就成功，没有就报错；`boot/limine.conf` 与安装器模板新增 `/SutureOS (direct GUI)`（`cmdline: gui`）跳过终端直接进桌面。独立内核版本号在 `include/sutureos/kernel_name.h`；PMM 管理上限 128 MiB → 1 GiB、内核堆 8 MiB → 32 MiB；修复无 USB 驱动时终端反复打印枚举放弃日志（保持放弃状态直到拔插）。新增核心验收 `kcore_acceptance.py`（26 项）与反向测试 `kcore_reverse_test.py`（15 项）。**启动后另开一个界面**：启动日志跑完后 `term_clear_full()` 清屏，再显示 SutureKernel banner 与提示符；**已安装系统需要登录**：从硬盘（`/SUTUREOS/INSTALLED`）启动时内核控制台先出 `SutureKernel login:` 与 `Password:`，凭安装向导设置的用户名与密码登录后才给 shell；**ISO 安装镜像免登录**直接进 shell；**USB 按键不再刷屏**：`[usb-hid] key ...` 调试日志默认不编译（仅 `USB_HID_KEY_LOGS` 调试构建才打印）。
+
+另外两项：**安装向导可只装终端**：创建完账户后询问 `Install extra features and the GUI desktop? [Y/n]: `（默认 Y），选 N 时不复制 `/GUISHELL`、写不带 direct-GUI 条目的 `limine.conf`，`/SUTUREOS/INSTALLED` 多一行 `gui=no`，之后 `startgui` 如实报 "this installed system was set up without the GUI (terminal-only install)"；**epoll 超时回归修复**：`syscall_ext.c` 的 `epoll_wait` 超时循环与 `clock_nanosleep` 的 `TIMER_ABSTIME` 分支都把内核栈上的 timespec 传给 `SYS_NANOSLEEP`，被 EL0 用户指针校验拒掉（串口 60 条 `[el0] bad ptr ... len=16`），60 ms 超时实际 43 ms 就结束（`musltest` 失败）→ 改为在内核单调时钟上直接等死线（`syscalls2_now_ns()`），libc 验收回到 23/23。
+
+再一项（安装流程的真缺陷）：**安装完成后设定的密码会被出厂默认值覆盖** —— `installer.c` 在装完后调 `persist_detect()` 打开持久化镜像，但此刻 ramfs `/etc` 仍是出厂种子（root/root、user/user），只有 `/mnt/target/etc` 带用户设定的密码；随后同一次会话里的 `sync` / `shutdown` / 退出 GUI 各触发一次 `persist_flush()`，把种子写回 `/SUTUREOS/PERSIST/etc`，重启后登录门按 PERSIST 校验，用户设定的密码被拒（`Login incorrect`）。修法：开镜后立即 `persist_restore()` 把刚写盘的账户读回 ramfs 并重跑 `userdb_init()/sudo_init()`，之后任何 flush 对账户文件都是 no-op。
+
 ## [v0.75.0-alpha] — 2026-12-30
 
 发布正文见 `docs/release-notes-v0.75.0-alpha.md`。**内核核心独立出来：SutureKernel（可抛离 GUI、终端 shell、内核内应用、Wayland 服务与 Rust GUI 单独构建）**：`scripts/build_suturekernel.py` 产出 2.27 MB 的 `build/suturekernel.elf`、`build/kcore/libsuturekernel.a`（119 个对象）与可启动的 `build/suturekernel.iso`；独立 init 任务 `examples/suturekernel-hello/main.c`（`suturekernel_main`）从静态库外链接，真 QEMU 启动到 `SutureKernel` banner、16/16 自检与 `RESULT: PASS`，无 GUI/shell/Wayland 行。完整 SutureOS 仍是参考发行版，源码路径不变（仅在 `SUTUREOS_CORE_PROFILE` 下走核心分支）。

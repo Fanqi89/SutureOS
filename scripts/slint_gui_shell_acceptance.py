@@ -244,7 +244,7 @@ def main():
                 time.sleep(gap)
             return load(name) if os.path.exists(os.path.join(ROOT, shot % name)) else None
 
-        if not wait_for('sutureos#', 180):
+        if not wait_for('suturekernel#', 180):
             print('[shell] shell prompt never appeared')
             return 1
         time.sleep(0.6)

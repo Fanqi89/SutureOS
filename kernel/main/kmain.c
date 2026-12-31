@@ -35,6 +35,59 @@ void st_sched_test(void);
 void st_eevdf_test(void);
 void st_xj_vfs_test(void);
 
+/* Boot mode: multiboot1 cmdline (mbi+16 is a NUL-terminated string pointer,
+ * valid when flags bit 2 is set; mbi+20 is mods_count, not a length).  "gui"
+ * (or "suturekernel.gui=1") skips the kernel console and boots straight into
+ * the desktop; every other value (including "verbose") keeps the default
+ * kernel terminal. */
+static int suture_boot_mode_gui(uint32_t mbi)
+{
+    const uint8_t *b = (const uint8_t *)(uintptr_t)mbi;
+    const uint32_t flags = *(const uint32_t *)b;
+    const char *cmd;
+    uint32_t i;
+
+    if (!mbi || !(flags & 4u)) return 0;
+    cmd = (const char *)(uintptr_t)(*(const uint32_t *)(b + 16));
+    if (!cmd || !*cmd) return 0;
+    for (i = 0; cmd[i] && i < 1024u; i++) {
+        const char *w = cmd + i;
+        if (w[0] == 'g' && w[1] == 'u' && w[2] == 'i' &&
+            (w[3] == ' ' || w[3] == '\t' || w[3] == '\0'))
+            return 1;
+        if (w[0] == 's' && w[1] == 'u' && w[2] == 't' && w[3] == 'u') {
+            const char *k = "suturekernel.gui=1";
+            uint32_t j = 0;
+            while (j < 17u && w[j] == k[j]) j++;
+            if (j == 17u) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Is the token `word` present in the multiboot1 cmdline (mbi+16 pointer,
+ * flags bit 2)?  Used for the installed-system marker `installed`, which the
+ * installer writes into /limine.conf. */
+static int suture_boot_cmdline_has(uint32_t mbi, const char *word)
+{
+    const uint8_t *b = (const uint8_t *)(uintptr_t)mbi;
+    const uint32_t flags = *(const uint32_t *)b;
+    const char *cmd;
+    uint32_t i, k, n;
+
+    if (!mbi || !(flags & 4u)) return 0;
+    cmd = (const char *)(uintptr_t)(*(const uint32_t *)(b + 16));
+    if (!cmd) return 0;
+    for (n = 0; word[n]; n++) { }
+    for (i = 0; cmd[i] && i < 1024u; i++) {
+        if (i > 0 && cmd[i - 1] != ' ' && cmd[i - 1] != '\t') continue;
+        for (k = 0; k < n && cmd[i + k] == word[k]; k++) { }
+        if (k == n && (cmd[i + n] == ' ' || cmd[i + n] == '\t' || cmd[i + n] == '\0'))
+            return 1;
+    }
+    return 0;
+}
+
 /* External symbols from boot.S */
 extern uint32_t _bss_start[];
 extern uint32_t _bss_end[];
@@ -83,7 +136,9 @@ static void suture_mem_bringup(uint32_t mbi, const char *tag)
         console_printf("[boot] %s: no mem_upper from multiboot, assuming 64 MiB\n", tag);
         mem_top = 64 * 1024 * 1024;
     }
-    if (mem_top > 128 * 1024 * 1024) mem_top = 128 * 1024 * 1024;
+    /* v0.76: lift the old 128 MiB management ceiling: PMM manages the full
+     * low identity map (up to 1 GiB) so the kernel has room to grow. */
+    if (mem_top > 1024u * 1024u * 1024u) mem_top = 1024u * 1024u * 1024u;
     if (mem_top <= kstart + 4096) {
         console_puts("[boot] ERROR: unusable memory layout\n");
         return;
@@ -94,10 +149,13 @@ static void suture_mem_bringup(uint32_t mbi, const char *tag)
                    tag, (void *)kstart, (void *)mem_top,
                    (unsigned long long)moe_pmm_free_count());
 
-    uintptr_t heap_pages = moe_pmm_alloc(2048);
+    /* v0.76: kernel heap 8 MiB -> 32 MiB.  The core image now carries its own
+     * terminal, fonts and console, and drivers/VFS/self-tests need headroom. */
+#define KERNEL_HEAP_PAGES 8192u
+    uintptr_t heap_pages = moe_pmm_alloc(KERNEL_HEAP_PAGES);
     if (heap_pages) {
-        lemis_heap_init((void *)heap_pages, 2048 * 4096);
-        console_printf("[boot] %s: heap 8 MiB at %p\n", tag, (void *)heap_pages);
+        lemis_heap_init((void *)heap_pages, (uintptr_t)KERNEL_HEAP_PAGES * 4096u);
+        console_printf("[boot] %s: heap 32 MiB at %p\n", tag, (void *)heap_pages);
     } else {
         console_printf("[boot] %s: heap alloc failed, keeping previous arena\n", tag);
     }
@@ -241,25 +299,13 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
         }
     }
 
-    /* Banner.  The full SutureOS distribution keeps its frozen boot
-     * presentation byte-for-byte; the standalone core profile identifies the
-     * reusable kernel itself as SutureKernel. */
-#ifdef SUTUREOS_CORE_PROFILE
+    /* Banner: ONE startup flow and ONE boot log for both the SutureOS
+     * distribution and the standalone SutureKernel core.  The terminal shows
+     * SutureKernel's own identity only - no distribution name/version and no
+     * hint about entering a desktop. */
     console_puts("\n");
-    console_printf("%s %s - standalone kernel core\n",
-                   SUTUREKERNEL_NAME, SUTUREOS_VERSION);
-    console_puts("SutureOS is the reference distribution built on this kernel\n");
-#else
-    console_puts("\n");
-    console_puts("  ____  _   _ _                 ____  ____\n");
-    console_puts(" / ___|| | | | |_ _   _ _ __ __ / ___|/ ___|\n");
-    console_puts(" \\___ \\| | | | __| | | | '__/ _\\___ \\___ \\\n");
-    console_puts("  ___) | |_| | |_| |_| | | | (_| ____) |__) |\n");
-    console_puts(" |____/ \\___/ \\__|\\__,_|_|  \\__,_|____/____/\n");
-    console_puts("\n");
-    console_puts("SutureOS - a stitched-together hobby OS kernel\n");
-    console_puts("Built from 15 open-source hobby OS kernels\n");
-#endif
+    console_printf("%s %s\n", SUTUREKERNEL_NAME, SUTUREKERNEL_VERSION);
+    console_puts("Built from open-source hobby OS kernels\n");
     console_puts("\n");
     /* Linux-style boot log. Everything below (and above) also goes to COM1, so
      * an automated boot can diff the whole sequence. */
@@ -334,16 +380,16 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
      * From here on every console_putc()/console_printf() is rendered as ANSI
      * text on a black-background, white-text terminal: the Linux-like console
      * that comes up before (and instead of) the GUI. */
-#ifndef SUTUREOS_CORE_PROFILE
     {
         extern void term_init_from_limine(void);
         extern int term_available(void);
         extern uint32_t term_cols(void), term_rows(void);
         term_init_from_limine();
         if (term_available()) {
-            /* Replay the milestones already reached so the visible console
-             * shows a complete English boot sequence, not just the tail. */
-            console_puts("=== SutureOS boot log ===\n");
+            /* One boot log for both build lines: replay the milestones already
+             * reached so the visible console shows a complete English boot
+             * sequence, not just the tail. */
+            console_puts("=== SutureKernel boot log ===\n");
             console_puts("[  OK  ] Bootloader hand-off (multiboot1 via Limine)\n");
             console_puts("[  OK  ] Physical memory manager + kernel heap\n");
             console_puts("[  OK  ] Interrupts, PIC, PIT, LAPIC\n");
@@ -356,9 +402,6 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
             console_puts("[init] terminal unavailable - continuing on fbcon/serial\n");
         }
     }
-#else
-    console_puts("[init] core profile: fbcon/serial console only (no GUI, no shell)\n");
-#endif
 
     /* ==================== Block devices + VFS bring-up ==================== */
     console_puts("\n[init] Initializing block layer + VFS...\n");
@@ -625,6 +668,18 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
                  * and every account (uid >= 1000) gets /home/<name> even when it
                  * has not written anything yet. */
                 sys_seed_home_dirs();
+                /* Login gate only when THIS boot came from the installed volume.
+                 * Limine does not fill multiboot's boot_device field on this path
+                 * (it reads 0x0 for both a CD and a hard disk), so the installed
+                 * limine.conf carries a `cmdline: installed` / `cmdline: gui
+                 * installed` marker: the kernel flags the console as installed
+                 * only when that marker is present.  A live ISO boot (even with
+                 * an installed disk attached, e.g. `upgrade`) has no marker and
+                 * stays password-free. */
+                {
+                    extern void sutureboot_set_installed(int on);
+                    sutureboot_set_installed(suture_boot_cmdline_has(mbi, "installed"));
+                }
             }
         }
     }
@@ -1122,11 +1177,7 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
     struct sched_task *idle_task = &sched_cpu.tasks[idle_tid];
     eevdf_init_cpu_idle(idle_task);
 
-#ifdef SUTUREOS_CORE_PROFILE
-    console_puts("\n[suturekernel] Phase-1 self-tests complete. Starting kernel init task...\n");
-#else
     console_puts("\n[stitch] Phase-1 self-tests complete. Starting shell...\n");
-#endif
 
     /* Create init task that runs the shell */
     /* Completed syscalls: mmap -> mprotect -> munmap round trip, plus the user-ABI
@@ -1166,26 +1217,38 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
         (void)syscalls2_boot_selftest();
     }
 
-#ifdef SUTUREOS_CORE_PROFILE
-    /* The core image owns no shell or GUI.  Its one init task is supplied by
-     * the image builder (examples/suturekernel-hello), which is exactly the
-     * hook an OS distribution built on libsuturekernel.a replaces. */
-    extern int suturekernel_main(void);
-    int shell_tid = sched_eevdf_create((void (*)(void *))(uintptr_t)suturekernel_main, NULL, 0);
-    if (shell_tid < 0) {
-        console_puts("[suturekernel] ERROR: failed to create init task\n");
-    } else {
-        console_printf("[suturekernel] init task created (tid=%d)\n", shell_tid);
-    }
-#else
-    extern int shell_run(void);
-    int shell_tid = sched_eevdf_create((void (*)(void *))(uintptr_t)shell_run, NULL, 0);
-    if (shell_tid < 0) {
-        console_puts("[init] ERROR: failed to create shell task\n");
-    } else {
-        console_printf("[init] Shell task created (tid=%d)\n", shell_tid);
-    }
+    /* Both build lines start SutureKernel's own console (the kernel terminal)
+     * as the init task.  In the full SutureOS image that console additionally
+     * forwards every non-kernel command to the distribution shell
+     * (kernel/shell/shell.c -> shell_process_line), which is where the
+     * desktop, file tools and apps live.  In the core image no distribution
+     * shell is linked and distro-only commands are reported as unavailable. */
+    {
+        int gui_boot = 0;
+#ifndef SUTUREOS_CORE_PROFILE
+        gui_boot = suture_boot_mode_gui(mbi);
 #endif
+        if (gui_boot) {
+            /* Boot mode "gui": the distribution starts its desktop directly
+             * (no kernel terminal task in between).  Images without a GUI
+             * report the error and stay halted. */
+            extern int suturekernel_gui(void);
+            int g_tid = sched_eevdf_create((void (*)(void *))(uintptr_t)suturekernel_gui, NULL, 0);
+            if (g_tid < 0) {
+                console_puts("[suturekernel] ERROR: failed to create GUI boot task\n");
+            } else {
+                console_printf("[suturekernel] boot mode gui: desktop task created (tid=%d)\n", g_tid);
+            }
+        } else {
+            extern void suturekernel_console(void);
+            int shell_tid = sched_eevdf_create((void (*)(void *))(uintptr_t)suturekernel_console, NULL, 0);
+            if (shell_tid < 0) {
+                console_puts("[suturekernel] ERROR: failed to create kernel console task\n");
+            } else {
+                console_printf("[suturekernel] kernel console task created (tid=%d)\n", shell_tid);
+            }
+        }
+    }
 
     console_puts("\n[stitch] Starting EEVDF scheduler...\n");
 

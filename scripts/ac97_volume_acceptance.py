@@ -104,7 +104,7 @@ def run_variant(tag, volume, port):
     try:
         deadline = time.time() + 75
         while time.time() < deadline:
-            if 'sutureos# ' in logtext():
+            if 'suturekernel# ' in logtext():
                 break
             time.sleep(0.4)
         q = Qmp(port)

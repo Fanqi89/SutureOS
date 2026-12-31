@@ -72,7 +72,7 @@ def main():
     try:
         q = Qmp(PORT)
         for _ in range(150):
-            if 'sutureos# ' in log_text():
+            if 'suturekernel# ' in log_text():
                 break
             time.sleep(1)
         for ch in 'ls /mnt/fat':

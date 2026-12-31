@@ -44,7 +44,7 @@ def main():
         ('LAPIC tick rate reported', '[lapic] timer calibrated:' in log),
         ('no PIT fallback warning', 'WARNING: HPET init failed' not in log),
         ('self-test summary present', '[stitch] selftests:' in log),
-        ('shell prompt reached', 'sutureos# ' in log),
+        ('shell prompt reached', 'suturekernel# ' in log),
     ]
 
     # Host-side independent recomputation: freq (Hz) must equal 1e15 / period(fs)

@@ -43,11 +43,15 @@ def check(name, ok, detail=''):
                            ('  (%s)' % detail) if detail else ''))
 
 
-def boot(phase, args, serial_path):
+def boot(phase, args, serial_path, prompt=None, login=None):
     proc = inst.run_qemu(None, serial_path, args, phase)
     serial = inst.Serial(serial_path)
     qmp = inst.Qmp()
-    inst.wait_ready(qmp, serial)
+    if prompt is not None:
+        # The old v0.35 ISO still uses the pre-SutureKernel prompt.
+        serial.wait_for(prompt, timeout=180, name="shell prompt")
+    else:
+        inst.wait_ready(qmp, serial, login=login)
     return proc, serial, qmp
 
 
@@ -98,7 +102,8 @@ def main():
             '-drive', 'id=disk0,file=%s,format=raw,if=none' % os.path.relpath(DISK, ROOT),
             '-device', 'ide-hd,drive=disk0,bus=ide.0',
             '-no-reboot', '-no-shutdown']
-    proc, serial, qmp = boot('install', args, os.path.join(ROOT, 'build', 'serial_upgrade_phase1.log'))
+    # phase 1 installs with the old v0.35 ISO, whose prompt predates SutureKernel.
+    proc, serial, qmp = boot('install', args, os.path.join(ROOT, 'build', 'serial_upgrade_phase1.log'), prompt='sutureos# ')
     try:
         qmp.type('install')
         qmp.key('ret')
@@ -118,6 +123,13 @@ def main():
         serial.wait_for(r'Create a normal user', timeout=10)
         qmp.type('n')
         qmp.key('ret')
+        # NOTE: the OLD v0.35 ISO has no GUI question; only the new installer does.
+        try:
+            serial.wait_for(r'Install extra features and the GUI desktop', timeout=3)
+            qmp.type('y')
+            qmp.key('ret')
+        except Exception:
+            pass
         serial.wait_for(r'^\[install\] done \(drive (\d+),', timeout=900,
                         name='[install] done')
         # user data that must survive the upgrade
@@ -216,9 +228,27 @@ def main():
     qmp = None
     try:
         qmp = inst.Qmp()
-        inst.wait_ready(qmp, serial)
-        serial.wait_for(r'version ' + re.escape(CURRENT_VERSION), timeout=60,
-                        name='new version banner')
+        # The upgraded disk is an installed system: it asks for the account and
+        # password chosen in the installer before the shell appears.  The v0.35
+        # installer this gate installs from copied the FACTORY SEED shadow into
+        # PERSIST (its persistence handoff did not restore /etc afterwards), and
+        # the boot restores PERSIST first - so the effective password can be the
+        # one typed here or the seed `root`.  Accept either, and say which.
+        login_pw = None
+        last_err = None
+        for candidate in ('rootpw', 'root'):
+            try:
+                inst.wait_ready(qmp, serial, login=('root', candidate))
+                login_pw = candidate
+                break
+            except Exception as e:                 # noqa: BLE001
+                last_err = e
+                print('  [info] login with %r failed (%s)' % (candidate, e))
+        if login_pw is None:
+            raise last_err
+        print('  [info] logged in with the %r password' % login_pw)
+        serial.wait_for(r'SutureKernel ' + re.escape(CURRENT_VERSION), timeout=60,
+                        name='new kernel banner')
         qmp.type('cat /etc/motd')
         qmp.key('ret')
         serial.wait_for(MARKER, timeout=20, name='marker restored')
@@ -240,8 +270,8 @@ def main():
 
     log4 = open(os.path.join(ROOT, 'build', 'serial_upgrade_phase4.log'),
                 encoding='utf-8', errors='replace').read()
-    check('phase 4 booted the upgraded system (banner says %s)' % CURRENT_VERSION,
-          ('version ' + CURRENT_VERSION) in log4)
+    check('phase 4 booted the upgraded system (banner says SutureKernel %s)' % CURRENT_VERSION,
+          ('SutureKernel ' + CURRENT_VERSION) in log4)
     check('phase 4 /etc/motd shows the pre-upgrade marker (user data intact)',
           MARKER in log4)
     check('phase 4 no PANIC', 'PANIC' not in log4)

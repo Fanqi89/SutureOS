@@ -58,7 +58,7 @@ def run_qemu(keys, log_name, after=8, boot_wait=90, key_delay=700):
     while time.time() < deadline:
         try:
             with open(log_path, encoding='utf-8', errors='replace') as fh:
-                if 'sutureos#' in fh.read():
+                if 'suturekernel#' in fh.read():
                     break
         except OSError:
             pass

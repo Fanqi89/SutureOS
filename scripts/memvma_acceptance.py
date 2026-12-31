@@ -120,7 +120,7 @@ def logtext(path):
 def wait_for_prompt(proc, path, timeout=420):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if 'sutureos# ' in logtext(path):
+        if 'suturekernel# ' in logtext(path):
             return True
         if proc.poll() is not None:
             print('[memvma] QEMU exited early (rc=%s); serial tail:' % proc.returncode)
@@ -298,7 +298,7 @@ def main():
     check('code page write: the process was killed (exit 128+14)',
           'run: memvma4 exited with 142' in log)
     check('the shell came back after every killed program',
-          log.count('sutureos# ') >= 4, 'prompt count=%d' % log.count('sutureos# '))
+          log.count('suturekernel# ') >= 4, 'prompt count=%d' % log.count('suturekernel# '))
 
     failed = [n for n, ok2, _d in checks if not ok2]
     for name, ok2, detail in checks:

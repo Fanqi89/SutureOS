@@ -203,7 +203,7 @@ def main():
 
         deadline = time.time() + 150
         while time.time() < deadline:
-            if 'sutureos# ' in log_text():
+            if 'suturekernel# ' in log_text():
                 break
             time.sleep(1.0)
         else:

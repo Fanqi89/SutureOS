@@ -20,7 +20,7 @@ Proves that user data survives a reboot/power-off of an installed system:
            (`[persist] restored N file(s)` / `[sys] ... restored N file(s)`),
            `cat /etc/motd` must show the changed text, `users` must list bob,
            `cat /home/bob/NOTE.TXT` must be the written text, and `su bob` with
-           the installed password must switch the prompt to bob@sutureos$.
+           the installed password must switch the prompt to bob@suturekernel$.
 
 Usage: py -3 scripts/persistence_acceptance.py
 """
@@ -178,7 +178,7 @@ def phase1_install_and_change(serial_log, checker):
     qmp = None
     try:
         qmp = Qmp()
-        serial.wait_for(r"sutureos# ", timeout=240, name="live shell prompt")
+        serial.wait_for(r"suturekernel# ", timeout=240, name="live shell prompt")
 
         # --- installer ---
         run_cmd(qmp, serial, "install")
@@ -192,12 +192,14 @@ def phase1_install_and_change(serial_log, checker):
         qmp.type(ROOT_PW); qmp.key("ret")
         serial.wait_for(r"Create a normal user", timeout=30)
         run_cmd(qmp, serial, "n")
+        serial.wait_for(r"Install extra features and the GUI desktop", timeout=30)
+        run_cmd(qmp, serial, "y")
         m = serial.wait_for(r"^\[install\] writing /SUTUREOS/PERSIST", timeout=420,
                             name="PERSIST skeleton")
         checker.check(True, "installer writes the /SUTUREOS/PERSIST skeleton")
         serial.wait_for(r"^\[install\] done", timeout=420, name="[install] done")
         checker.check(True, "installation finished ([install] done)")
-        serial.wait_for(r"sutureos# ", timeout=120, name="shell back after install")
+        serial.wait_for(r"suturekernel# ", timeout=120, name="shell back after install")
 
         # --- add a user, write data, flush, power off ---
         run_cmd(qmp, serial, "useradd " + USER)
@@ -434,7 +436,7 @@ def phase3_boot_again(serial_log, checker):
         serial.wait_for(r"^\[sys\] installed system volume .*restored", timeout=60,
                         name="[sys] restored line")
         checker.check(True, "[sys] reports the PERSIST restore (not the legacy fallback)")
-        serial.wait_for(r"sutureos# ", timeout=180, name="shell prompt")
+        serial.wait_for(r"suturekernel# ", timeout=180, name="shell prompt")
 
         run_cmd(qmp, serial, "cat /etc/motd")
         m = serial.wait_for(rf"^{re.escape(MOTD_TEXT)}", timeout=20, name="/etc/motd text")
@@ -462,7 +464,7 @@ def phase3_boot_again(serial_log, checker):
         serial.wait_for(r"[Pp]assword", timeout=20, name="su password prompt")
         qmp.type(USER_PW)
         qmp.key("ret")
-        serial.wait_for(rf"{USER}@sutureos\$ ", timeout=30, name="user prompt")
+        serial.wait_for(rf"{USER}@suturekernel\$ ", timeout=30, name="user prompt")
         checker.check(True, f"su {USER} works with the password set before the reboot")
         run_cmd(qmp, serial, "whoami")
         serial.wait_for(rf"^{USER}\s*$", timeout=20, name="whoami")

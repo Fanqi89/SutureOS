@@ -169,9 +169,14 @@ int shell_cmd_wlshow(int argc, char **argv);
 void shell_putc(char c);
 void shell_puts(const char *s);
 void shell_refresh_prompt(void);  /* root: sutureos# ... non-root: user@sutureos$ */
+/* The kernel console (kernel/core/kconsole.c) owns the prompt line now: the
+ * distribution shell only keeps g_shell.prompt in sync for `su`/`login`. */
+void shell_set_kernel_prompt(int on);
+/* Entry point for the "boot straight into the GUI" boot mode: runs the same
+ * startgui path without an interactive kernel console task in between. */
+int suturekernel_gui(void);
 void shell_printf(const char *fmt, ...);
 void shell_set_colors(uint32_t fg, uint32_t bg);
 void shell_scroll_message(const char *msg);  /* For boot/shutdown messages */
 
 #endif /* STITCH_SHELL_H */
-
